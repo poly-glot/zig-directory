@@ -56,11 +56,14 @@ mkdir -p "$DMOZDB_DATA_DIR"
 unzip -q data/store.dat.zip -d "$DMOZDB_DATA_DIR"
 export DMOZDB_VECTOR_MODEL="$PWD/models/vector_model.bin"
 ./zig-out/bin/dmozdb &
-sleep 2
+until (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; do sleep 1; done
 ```
 
 Three things trip people up. The data directory must be an absolute path. The server refuses to start without
 `DMOZDB_VECTOR_MODEL`. The sample store is 506 MB once unzipped.
+
+The last line waits until the server accepts connections. The first start takes several seconds, because the
+server upgrades the sample store to the current format and builds its indexes; later starts take about a second.
 
 The server listens on `127.0.0.1:8080`. Send it a ping (op 255) and a stats request (op 15) with bash alone:
 
@@ -158,7 +161,7 @@ library owns the generic machinery:
 | `epoll.zig`, `connection.zig`, `run.zig` | Multi-reactor epoll server, connection slots, bootstrap               |
 | `protocol/framing.zig`               | Request/response framing, `processFrames`, per-op latency histograms      |
 | `server_config.zig`                  | `ServerConfig.fromEnv(prefix)`: port, bind, trusted IPs/CIDRs, sizing     |
-| `bloom.zig`, `inverted_index.zig`, `codec.zig` | Bloom filter, tokenizer, `FixedString`, composite keys           |
+| `bloom.zig`, `inverted_index.zig`, `codec.zig` | Bloom filter, tokeniser, `FixedString`, composite keys           |
 | `tsgen.zig`                          | TypeScript client generator behind `zig build gen-client-ts`              |
 
 This repository (`src/`) declares the directory schema (`zigstore.schema(...)` in `src/directory.zig`), the `Category` /
