@@ -2,15 +2,14 @@ name: "CI"
 
 # The three tier gates, the same ones the local Stop hook runs. cd.yaml builds
 # and deploys; this only ever reads. Triggers mirror cd.yaml so a change is
-# gated on the same events that would ship it.
+# gated on the same events that would ship it. A push to main is gated by
+# cd.yaml calling this workflow, so the deploy waits for these jobs on the
+# same commit.
 on:
-  push:
-    branches:
-      - main
-      - master
   pull_request:
     branches:
       - main
+  workflow_call:
 
 permissions:
   contents: read
@@ -136,3 +135,18 @@ jobs:
       # undescribed parameter, no unbounded integer. Needs no running server.
       - name: pytest
         run: uv run pytest -q
+
+  policy:
+    name: deployment and workflow policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: "2.9.7"
+
+      - name: deno test deployment
+        run: deno test --no-config --allow-read deployment/policy_test.ts

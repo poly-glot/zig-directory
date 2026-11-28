@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - master
   # PRs build + push the images (so a controlled manual cutover can use them)
   # but do NOT deploy — the cd job is gated to push events below.
   pull_request:
@@ -12,17 +11,19 @@ on:
       - main
 
 permissions:
-  contents: write
-
-env:
-  OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
-  OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
-  OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
-  OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
-  OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+  contents: read
 
 jobs:
+  tests:
+    name: Tests
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yaml
+
   ci:
+    permissions:
+      contents: read
     # Native arm64 runner (free for public repos): the image compiles the Zig
     # backend and runs a Vite build, both of which crawl under QEMU emulation.
     # The OKE nodes are Ampere A1 (arm64), so this also matches the target arch.
@@ -45,6 +46,12 @@ jobs:
       - name: Get or create an OCIR Repository
         uses: oracle-actions/get-ocir-repository@v1.2.1
         id: get-ocir-repository
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
         with:
           name: zig-directory
           compartment: ${{ secrets.OCI_COMPARTMENT_OCID }}
@@ -52,6 +59,12 @@ jobs:
       - name: Log into OCIR
         uses: oracle-actions/login-ocir@v1.2.1
         id: login-ocir
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
         with:
           auth_token: ${{ secrets.OCI_AUTH_TOKEN }}
 
@@ -116,8 +129,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=mcp
 
   cd:
-    needs: ci
-    # Deploy only on a real push to main/master — never on a PR build. The first
+    needs: [ci, tests]
+    permissions:
+      contents: write
+    concurrency:
+      cancel-in-progress: false
+      group: deploy
+    # Deploy only on a real push to main — never on a PR build. The first
     # split cutover is done manually (the StatefulSet needs a one-time
     # --cascade=orphan recreate); after that, push-to-main applies normally.
     if: github.event_name == 'push'
@@ -130,6 +148,12 @@ jobs:
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@v1.5.0
         id: configure-kubectl
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
@@ -177,3 +201,8 @@ jobs:
 
           # The actual deploy — always runs regardless of the bookkeeping above.
           kubectl apply -k .
+
+      - name: Wait for the web and mcp rollouts
+        run: |
+          kubectl --namespace dmozdb rollout status deployment/web --timeout=300s
+          kubectl --namespace dmozdb rollout status deployment/mcp --timeout=300s
