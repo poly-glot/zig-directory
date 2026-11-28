@@ -660,7 +660,7 @@ export class DmozClient {
   }
 
   private settleWithin(result: Promise<RawResponse>): Promise<RawResponse> {
-    let timer: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         reject(
