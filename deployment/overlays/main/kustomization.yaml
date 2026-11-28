@@ -22,7 +22,7 @@ images:
   newTag: 09d6ae1d73662813fe051f4b64ea65f865e4dbf7-backend
 - name: dmozdb-mcp
   newName: lhr.ocir.io/lrhvckxzwf3l/zig-directory
-  newTag: 09d6ae1d73662813fe051f4b64ea65f865e4dbf7-mcp
+  newTag: c026750e051c5c43b2933707e9c23147bc85d41c-mcp
 - name: dmozdb-web
   newName: lhr.ocir.io/lrhvckxzwf3l/zig-directory
-  newTag: 09d6ae1d73662813fe051f4b64ea65f865e4dbf7-web
+  newTag: c026750e051c5c43b2933707e9c23147bc85d41c-web
