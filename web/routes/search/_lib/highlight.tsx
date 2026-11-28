@@ -1,4 +1,4 @@
-import type { ComponentChildren } from "preact";
+import { type ComponentChildren, Fragment } from "preact";
 import { contentWords } from "./targets.ts";
 
 const REGEX_SPECIALS = /[.*+?^${}()|[\]\\]/g;
@@ -20,5 +20,7 @@ export function highlight(
   const safe = tokens.map((t) => t.replace(REGEX_SPECIALS, "\\$&"));
   const re = new RegExp(`\\b(${safe.join("|")})\\b`, "gi");
   const parts = text.split(re);
-  return parts.map((p, i) => i % 2 === 1 ? <mark key={i}>{p}</mark> : p);
+  return parts.map((p, i) =>
+    i % 2 === 1 ? <mark key={i}>{p}</mark> : <Fragment key={i}>{p}</Fragment>
+  );
 }

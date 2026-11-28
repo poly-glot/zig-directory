@@ -27,8 +27,7 @@ const PRINCIPLES: Principle[] = [
   {
     num: "02",
     name: "Hierarchical, not algorithmic",
-    description:
-      "Sixteen ODP-style top-level categories, no scoring, no reordering.",
+    description: "ODP-style top-level categories, no scoring, no reordering.",
   },
   {
     num: "03",

@@ -162,12 +162,12 @@ pub fn cascade_status_change(
 }
 
 // A token key is the token text followed by the big-endian id, so one buffer sized by the
-// tokenizer's maximum covers every key without a heap allocation on the write path.
+// tokeniser's maximum covers every key without a heap allocation on the write path.
 const token_key_len_max: usize = inverted_index.MAX_TOKEN_LEN + 8;
 
 // The engine refuses an over-long key or value only here, after the WAL append, where the
 // refusal fails every replay too. Every key and value apply writes but the slug path has its
-// length fixed by a record type or capped by the tokenizer, so it fits by construction; the
+// length fixed by a record type or capped by the tokeniser, so it fits by construction; the
 // slug path is checked on the commit path by `changeset.ensure_keys_fit`.
 comptime {
     assert(token_key_len_max <= zigstore.MAX_KEY_LEN);

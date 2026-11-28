@@ -7,6 +7,22 @@
 export const encoder = new TextEncoder();
 export const decoder = new TextDecoder();
 
+const HTML_ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+const HTML_ENTITY = /&(?:amp|lt|gt|quot|#39);/g;
+
+export function decodeHtmlEntities(text: string): string {
+  if (!text.includes("&")) return text;
+
+  return text.replace(HTML_ENTITY, (entity) => HTML_ENTITIES[entity]);
+}
+
 // ── BufferReader ──────────────────────────────────────────────
 
 /** Stateful binary reader that advances a cursor through a buffer. */
@@ -57,7 +73,9 @@ export class BufferReader {
     const start = this.dv.byteOffset + this.pos;
     this.pos += capacity;
     const len = this.u16();
-    return decoder.decode(new Uint8Array(this.dv.buffer, start, len));
+    return decodeHtmlEntities(
+      decoder.decode(new Uint8Array(this.dv.buffer, start, len)),
+    );
   }
 
   /** Read an i64 unix-seconds timestamp and return a Date. */

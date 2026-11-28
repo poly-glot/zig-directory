@@ -1,7 +1,7 @@
 import type { Category } from "../../../lib/dmoz-client.ts";
 import SectionHead from "../../common/SectionHead/SectionHead.tsx";
 import CategoryRow from "../../common/CategoryRow/CategoryRow.tsx";
-import { pad2 } from "../../../lib/format.ts";
+import { countInWords, pad2 } from "../../../lib/format.ts";
 
 interface Props {
   categories: Category[];
@@ -22,7 +22,7 @@ export default function HomeCategoriesSection({ categories }: Props) {
           topic="The index"
           title={
             <>
-              Sixteen categories.<br />One open archive.
+              {countInWords(visible.length)} categories.<br />One open archive.
             </>
           }
           lede="Every link is reviewed by a human editor before it enters the index. Categories follow the original ODP taxonomy; subcategories are curated by topic stewards."

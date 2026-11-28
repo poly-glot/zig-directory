@@ -22,10 +22,19 @@ concurrency:
 
 jobs:
   zig:
-    name: zig build test
-    # Native arm64, as cd.yaml uses: the OKE nodes are Ampere A1 and the Zig
-    # build crawls under QEMU emulation.
-    runs-on: ubuntu-24.04-arm
+    name: zig build test (${{ matrix.arch }})
+    # Both native: arm64 is what cd.yaml ships to the Ampere A1 nodes, and
+    # x86_64 is what most people who clone this build on. An unaligned read
+    # that arm64 tolerates aborts on x86_64, so only this job would see it.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     env:
       ZIG_VERSION: "0.16.0"
     steps:
@@ -47,8 +56,8 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-          key: zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'build.zig') }}
-          restore-keys: zig-${{ env.ZIG_VERSION }}-
+          key: zig-${{ env.ZIG_VERSION }}-${{ matrix.arch }}-${{ hashFiles('build.zig.zon', 'build.zig') }}
+          restore-keys: zig-${{ env.ZIG_VERSION }}-${{ matrix.arch }}-
 
       - name: zig build test
         run: zig build test --summary all

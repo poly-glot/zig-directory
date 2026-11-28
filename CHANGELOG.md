@@ -20,6 +20,11 @@ commit history, and the pull request numbers are the ones in that history. The f
 
 ### Changed
 
+- CI runs the backend tests on x86_64 as well as arm64.
+- The README quickstart waits for the server to accept connections instead of sleeping two seconds; the first start
+  upgrades the sample store and takes longer than that.
+- Titles and descriptions stored with HTML entities (`&amp;`) are shown decoded.
+- The home page counts its top-level categories instead of always saying sixteen.
 - zigstore 4.0.0: keys and values over the engine's limits are refused before the WAL append, a failed recovery no
   longer truncates the WAL, and a failed WAL batch is no longer reported durable.
 - Public pages, `/api/v1` and the MCP tools count approved links only.
