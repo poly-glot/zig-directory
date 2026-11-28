@@ -3,20 +3,27 @@ import { check, group, sleep } from "k6";
 import { Trend } from "k6/metrics";
 
 // Stress test for the dmozdb directory: homepage, category pages (incl.
-// deeper subtrees + pagination), and search. Hits the live OKE deployment.
-const BASE = __ENV.BASE_URL || "https://directory.junaid.guru";
+// deeper subtrees + pagination), and search. There is no default target: it
+// loads whatever BASE_URL names, so pass one you are allowed to load, e.g.
+// `k6 run -e BASE_URL=http://localhost:8000 k6/stress.js`.
+const BASE = __ENV.BASE_URL;
+if (!BASE) {
+  throw new Error(
+    "BASE_URL is required, e.g. -e BASE_URL=http://localhost:8000. " +
+      "There is deliberately no default target.",
+  );
+}
 
 // Tunable load profile. Override per-run with `-e VUS=50 -e DURATION=1m`,
-// or rely on the ramping stages below when STAGED=1 (the default).
-const VUS = parseInt(__ENV.VUS || "300", 10);
-const DURATION = __ENV.DURATION || "5m";
+// or rely on the ramping stages below when STAGED=1.
+const VUS = parseInt(__ENV.VUS || "10", 10);
+const DURATION = __ENV.DURATION || "1m";
 const STAGED = (__ENV.STAGED || "0") === "1";
 
 // Cloud run config. Pin execution to the London load zone (eu-west, closest to
 // the OKE deployment) so latency reflects the app, not transatlantic RTT.
 // Zone codes: https://grafana.com/docs/grafana-cloud/testing/k6/author-run/use-load-zones/
 const CLOUD = {
-  projectID: 7298441,
   name: "dmozdb directory — home/categories/search stress",
   distribution: {
     london: { loadZone: "amazon:gb:london", percent: 100 },
