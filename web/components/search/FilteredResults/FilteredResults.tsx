@@ -3,6 +3,7 @@ import type {
   Chip,
   LinkCounts,
   Relaxation,
+  SpellingNotice,
   Suggestion,
 } from "../../../routes/search/_lib/types.ts";
 import SectionHead from "../../common/SectionHead/SectionHead.tsx";
@@ -10,6 +11,7 @@ import ResultArticle from "../ResultArticle/ResultArticle.tsx";
 import styles from "./FilteredResults.module.css";
 
 interface Props {
+  spelling?: SpellingNotice;
   chips: Chip[];
   plainHref: string;
   relaxations: Relaxation[];
@@ -35,6 +37,22 @@ export function FilteredCount({ counts }: { counts: LinkCounts }) {
       {counted(counts.hosts, "host", "hosts")} ·{" "}
       {counted(counts.domains, "domain", "domains")}
     </>
+  );
+}
+
+const LIST = new Intl.ListFormat("en-GB", { type: "conjunction" });
+
+function Spelling({ notice }: { notice: SpellingNotice }) {
+  return (
+    <p class={styles.spelling} data-spelling-notice>
+      Showing results for <strong>{LIST.format(notice.corrected)}</strong>, not
+      {" "}
+      {LIST.format(notice.typed)}.{" "}
+      <a class="under" href={notice.literalHref}>
+        Search for what you typed instead
+      </a>
+      .
+    </p>
   );
 }
 
@@ -105,8 +123,16 @@ function NoMatch({ relaxations }: { relaxations: Relaxation[] }) {
 }
 
 export default function FilteredResults(
-  { chips, plainHref, relaxations, suggestions, links, tokens, nextHref }:
-    Props,
+  {
+    spelling,
+    chips,
+    plainHref,
+    relaxations,
+    suggestions,
+    links,
+    tokens,
+    nextHref,
+  }: Props,
 ) {
   return (
     <section class="section">
@@ -114,6 +140,7 @@ export default function FilteredResults(
         <div class="mb-24">
           <SectionHead num="01" topic="Listings" title="Matching links." />
         </div>
+        {spelling ? <Spelling notice={spelling} /> : null}
         <Targets chips={chips} plainHref={plainHref} />
         <Suggested suggestions={suggestions} />
         {links.length === 0

@@ -8,6 +8,11 @@ import {
 } from "./dmoz-client.ts";
 import type { Religion } from "./dmoz-protocol.gen.ts";
 import { onnxRuntime } from "./onnx-runtime.ts";
+import {
+  createSpeller,
+  MAX_SPELLED_WORDS,
+  type SpellEntry,
+} from "./spelling.ts";
 
 export const NER_MODEL_REPO = "Xenova/bert-base-NER";
 export const NER_MODEL_REVISION = "8e892123e8b7c2c0c2bd1dcb598b7d244c4e53aa";
@@ -229,6 +234,7 @@ export interface QueryVocabulary {
   countryOf(phrase: string): string | undefined;
   religionOf(word: string): Religion | undefined;
   isCommon(word: string): boolean;
+  correct(phrase: string): string | undefined;
 }
 
 let loading: Promise<Resources> | undefined;
@@ -260,6 +266,17 @@ function countryNames(
   });
 }
 
+function spellEntries(countries: Map<string, string>): SpellEntry[] {
+  const spelled = (name: string) => name.split(" ").length <= MAX_SPELLED_WORDS;
+  return [
+    ...[...countries].map(([name, code]) => ({ name, key: `country:${code}` })),
+    ...[...RELIGION_NAMED].map(([name, religion]) => ({
+      name,
+      key: `religion:${religion}`,
+    })),
+  ].filter((entry) => spelled(entry.name));
+}
+
 export function queryVocabulary(): Promise<QueryVocabulary> {
   vocabulary ??= Promise.all([gazetteer(), common()]).then(
     ([places, words]) => {
@@ -269,10 +286,12 @@ export function queryVocabulary(): Promise<QueryVocabulary> {
           [foldPlaceName(word), code] as [string, string]
         ),
       ]);
+      const speller = createSpeller(spellEntries(countries));
       return {
         countryOf: (phrase) => countries.get(foldPlaceName(phrase)),
         religionOf: (word) => RELIGION_NAMED.get(word.toLowerCase()),
         isCommon: (word) => words.has(word.toLowerCase()),
+        correct: (phrase) => speller.correct(foldPlaceName(phrase)),
       };
     },
   );

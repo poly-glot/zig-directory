@@ -7,8 +7,9 @@ import {
 } from "../../../lib/dmoz-client.ts";
 import type { Religion } from "../../../lib/dmoz-protocol.gen.ts";
 import type { QueryVocabulary } from "../../../lib/entities.ts";
+import { MAX_SPELLED_WORDS } from "../../../lib/spelling.ts";
 import { searchHref } from "./queryParams.ts";
-import { ROLE_CUES, roleCategories, roleOf } from "./roles.ts";
+import { correctRole, ROLE_CUES, roleCategories, roleOf } from "./roles.ts";
 import type { Chip } from "./types.ts";
 
 type TargetKind =
@@ -25,10 +26,25 @@ export interface Target {
   categoryId?: number;
 }
 
+export interface Correction {
+  from: string;
+  to: string;
+  cued: boolean;
+}
+
 export interface Understanding {
   targets: Target[];
   words: string[];
+  corrections?: Correction[];
   error?: string;
+}
+
+type SpellingMode = "off" | "cued" | "any";
+
+interface Corrected {
+  target: Target;
+  length: number;
+  correction: Correction;
 }
 
 interface Constraint {
@@ -40,6 +56,7 @@ interface Constraint {
 interface Typed {
   targets: Target[];
   text: string;
+  corrections?: Correction[];
   error?: string;
 }
 
@@ -60,6 +77,7 @@ interface KindRule {
   neighbours?: NeighbourRule;
   cues?: ReadonlySet<string>;
   normalise(raw: string, vocabulary: QueryVocabulary): string | undefined;
+  correct?(raw: string, vocabulary: QueryVocabulary): string | undefined;
   label(target: Target, categoryLabel: string): string;
 }
 
@@ -74,6 +92,7 @@ const QUOTES = /^"|"$/g;
 const MAX_HOST_BYTES = 64;
 const MAX_NAME_WORDS = 4;
 const MAX_PLACE_WORDS = 8;
+const MIN_UNCUED_TARGETS = 2;
 const REGION = new Intl.DisplayNames(["en"], { type: "region" });
 
 const STOPWORDS = new Set(
@@ -87,12 +106,13 @@ const NEIGHBOUR_CUES = new Set(
 const PERSON_CUES = new Set([...NEIGHBOUR_CUES, ...ROLE_CUES]);
 const CUE_BEFORE = new Set(["in", "under", "within", "inside", "into"]);
 const CUE_AFTER = new Set(["category", "categories", "section"]);
+const SPELLING_CUE_BEFORE = new Set([...CUE_BEFORE, "from"]);
 
 function isHostSuffix(site: string): boolean {
   return site.length <= MAX_HOST_BYTES && HOST_SUFFIX.test(site);
 }
 
-function capitalised(words: string): string {
+export function capitalised(words: string): string {
   return words.replace(
     /(^|\s)(\p{L})/gu,
     (_, gap, first) => gap + first.toUpperCase(),
@@ -120,6 +140,7 @@ const KINDS: Record<TargetKind, KindRule> = {
     example: "country:pk",
     normalise: (raw, vocabulary) =>
       COUNTRY_CODE.test(raw) ? raw.toUpperCase() : vocabulary.countryOf(raw),
+    correct: (raw, vocabulary) => vocabulary.correct(raw),
     label: (target) => `Tied to ${REGION.of(target.value) ?? target.value}`,
   },
   category: {
@@ -139,6 +160,7 @@ const KINDS: Record<TargetKind, KindRule> = {
     noun: "religion",
     example: "religion:islam",
     normalise: (raw, vocabulary) => vocabulary.religionOf(raw),
+    correct: (raw, vocabulary) => vocabulary.correct(raw),
     label: (target) => `About ${capitalised(target.value)}`,
   },
   name: {
@@ -157,6 +179,7 @@ const KINDS: Record<TargetKind, KindRule> = {
     noun: "kind of person",
     example: "role:politicians",
     normalise: (raw) => roleOf(raw),
+    correct: (raw) => correctRole(raw.toLowerCase()),
     label: (target) => `People filed as ${capitalised(target.value)}`,
   },
 };
@@ -180,21 +203,47 @@ function targetLabel(target: Target, categoryLabel = ""): string {
   return KINDS[target.kind].label(target, categoryLabel);
 }
 
+function typedValue(
+  kind: TargetKind,
+  raw: string,
+  vocabulary: QueryVocabulary,
+  tolerant: boolean,
+): { value: string; correction?: Correction } | undefined {
+  const rule = KINDS[kind];
+  const value = rule.normalise(raw, vocabulary);
+  if (value !== undefined) return { value };
+  if (!tolerant) return undefined;
+
+  const name = rule.correct?.(raw, vocabulary);
+  const corrected = name === undefined
+    ? undefined
+    : rule.normalise(name, vocabulary);
+  if (name === undefined || corrected === undefined) return undefined;
+
+  return { value: corrected, correction: { from: raw, to: name, cued: true } };
+}
+
 export function typedTargets(
   query: string,
   vocabulary: QueryVocabulary,
+  tolerant = false,
 ): Typed {
   const targets: Target[] = [];
+  const corrections: Correction[] = [];
   for (const [, operator, quoted] of query.matchAll(OPERATOR)) {
     const kind = KIND_OF_OPERATOR.get(operator.toLowerCase())!;
     const raw = quoted.replace(QUOTES, "");
-    const value = KINDS[kind].normalise(raw, vocabulary);
-    if (value === undefined) {
-      return { targets, text: query, error: unmatched(kind, raw) };
-    }
-    targets.push({ kind, value });
+    const typed = typedValue(kind, raw, vocabulary, tolerant);
+    if (!typed) return { targets, text: query, error: unmatched(kind, raw) };
+
+    targets.push({ kind, value: typed.value });
+    if (typed.correction) corrections.push(typed.correction);
   }
-  return { targets, text: query.replace(OPERATOR, " ") };
+
+  const text = query.replace(OPERATOR, " ");
+  return corrections.length > 0
+    ? { targets, text, corrections }
+    : { targets, text };
 }
 
 function wordsOf(text: string): string[] {
@@ -218,11 +267,16 @@ export function rankedQuery(text: string): string {
   return words.length > 0 ? words.join(" ") : text;
 }
 
-function cued(words: readonly string[], start: number, end: number): boolean {
+function cued(
+  words: readonly string[],
+  start: number,
+  end: number,
+  cuesBefore: ReadonlySet<string> = CUE_BEFORE,
+): boolean {
   const before = words[start - 1] === "the"
     ? words[start - 2]
     : words[start - 1];
-  return CUE_BEFORE.has(before ?? "") || CUE_AFTER.has(words[end] ?? "");
+  return cuesBefore.has(before ?? "") || CUE_AFTER.has(words[end] ?? "");
 }
 
 function nameShaped(phrase: readonly string[]): boolean {
@@ -290,19 +344,88 @@ function targetFor(
   return undefined;
 }
 
+function closesPhrase(words: readonly string[], end: number): boolean {
+  return end === words.length || STOPWORDS.has(words[end]);
+}
+
+function spellable(
+  span: readonly string[],
+  vocabulary: QueryVocabulary,
+): boolean {
+  const worded = isContentWord(span[0]) && nameShaped(span);
+  return worded && (span.length > 1 || !vocabulary.isCommon(span[0]));
+}
+
+function correctedTargetAt(
+  words: readonly string[],
+  start: number,
+  vocabulary: QueryVocabulary,
+  taken: ReadonlySet<TargetKind>,
+  mode: SpellingMode,
+): Corrected | undefined {
+  if (mode === "off") return undefined;
+
+  const longest = Math.min(MAX_SPELLED_WORDS, words.length - start);
+  for (let length = longest; length >= 1; length--) {
+    const span = words.slice(start, start + length);
+    const end = start + length;
+    const isCued = cued(words, start, end, SPELLING_CUE_BEFORE) &&
+      closesPhrase(words, end);
+    if ((mode === "cued" && !isCued) || !spellable(span, vocabulary)) continue;
+
+    const from = span.join(" ");
+    const to = vocabulary.correct(from);
+    if (to === undefined) continue;
+
+    const spelt = to.split(" ");
+    const target = targetFor(spelt, 0, spelt.length, vocabulary, new Map());
+    if (target && !taken.has(target.kind)) {
+      return { target, length, correction: { from, to, cued: isCued } };
+    }
+  }
+  return undefined;
+}
+
 function longestTargetAt(
   words: readonly string[],
   start: number,
   vocabulary: QueryVocabulary,
   names: ReadonlyMap<string, NameMatch>,
   taken: ReadonlySet<TargetKind>,
-): { target: Target; length: number } | undefined {
+  mode: SpellingMode,
+): { target: Target; length: number; correction?: Correction } | undefined {
   const longest = Math.min(MAX_PLACE_WORDS, words.length - start);
   for (let length = longest; length >= 1; length--) {
     const target = targetFor(words, start, start + length, vocabulary, names);
     if (target && !taken.has(target.kind)) return { target, length };
   }
-  return undefined;
+  return correctedTargetAt(words, start, vocabulary, taken, mode);
+}
+
+function guessedRole(
+  kept: readonly string[],
+  hasTargets: boolean,
+  mode: SpellingMode,
+): { role: string; correction?: Correction } | undefined {
+  const residual = kept.filter((word) => !ROLE_CUES.has(word)).join(" ");
+  const role = roleOf(residual);
+  if (role) return { role };
+  if (mode !== "any" || !hasTargets) return undefined;
+
+  const to = correctRole(residual);
+  const corrected = to === undefined ? undefined : roleOf(to);
+  if (to === undefined || corrected === undefined) return undefined;
+
+  return { role: corrected, correction: { from: residual, to, cued: false } };
+}
+
+function withCorrections(
+  understanding: Understanding,
+  corrections: readonly Correction[],
+): Understanding {
+  return corrections.length > 0
+    ? { ...understanding, corrections: [...corrections] }
+    : understanding;
 }
 
 export function recognise(
@@ -310,16 +433,25 @@ export function recognise(
   typed: readonly Target[],
   vocabulary: QueryVocabulary,
   names: ReadonlyMap<string, NameMatch>,
+  mode: SpellingMode = "off",
 ): Understanding {
   const words = wordsOf(text);
   const targets = [...typed];
+  const corrections: Correction[] = [];
   const taken = new Set(
     targets.filter((t) => KINDS[t.kind].single).map((t) => t.kind),
   );
   const rest: string[] = [];
 
   for (let start = 0; start < words.length;) {
-    const found = longestTargetAt(words, start, vocabulary, names, taken);
+    const found = longestTargetAt(
+      words,
+      start,
+      vocabulary,
+      names,
+      taken,
+      mode,
+    );
     if (!found) {
       rest.push(words[start]);
       start += 1;
@@ -327,6 +459,7 @@ export function recognise(
     }
 
     targets.push(found.target);
+    if (found.correction) corrections.push(found.correction);
     if (KINDS[found.target.kind].single) taken.add(found.target.kind);
     start += found.length;
   }
@@ -334,14 +467,46 @@ export function recognise(
   const cues = new Set(targets.flatMap((t) => [...(KINDS[t.kind].cues ?? [])]));
   const kept = rest.filter((word) => isContentWord(word) && !cues.has(word));
 
-  const role = taken.has("role")
+  const guessed = taken.has("role")
     ? undefined
-    : roleOf(kept.filter((word) => !ROLE_CUES.has(word)).join(" "));
-  if (role) {
-    return { targets: [...targets, { kind: "role", value: role }], words: [] };
+    : guessedRole(kept, targets.length > 0, mode);
+  if (guessed) {
+    if (guessed.correction) corrections.push(guessed.correction);
+    const role: Target = { kind: "role", value: guessed.role };
+    return withCorrections(
+      { targets: [...targets, role], words: [] },
+      corrections,
+    );
   }
 
-  return { targets, words: [...new Set(kept)] };
+  return withCorrections({ targets, words: [...new Set(kept)] }, corrections);
+}
+
+function acceptable(understanding: Understanding): boolean {
+  const corrections = understanding.corrections ?? [];
+  const wholeQuestionNamed = understanding.words.length === 0 &&
+    understanding.targets.length >= MIN_UNCUED_TARGETS;
+  return wholeQuestionNamed || corrections.every((c) => c.cued);
+}
+
+export function recogniseTolerantly(
+  typed: Typed,
+  vocabulary: QueryVocabulary,
+  names: ReadonlyMap<string, NameMatch>,
+): Understanding {
+  const attempt = (mode: SpellingMode) =>
+    recognise(typed.text, typed.targets, vocabulary, names, mode);
+  const loose = attempt("any");
+  const understanding = acceptable(loose) ? loose : attempt("cued");
+
+  const corrections = [
+    ...(typed.corrections ?? []),
+    ...(understanding.corrections ?? []),
+  ];
+  return withCorrections(
+    { targets: understanding.targets, words: understanding.words },
+    corrections,
+  );
 }
 
 export function isOnlyAGuessedRole(
