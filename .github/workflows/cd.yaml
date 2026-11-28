@@ -34,17 +34,17 @@ jobs:
       BACKEND_SHA: ${{ steps.backend.outputs.sha }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The backend tag below is the last commit that touched its inputs,
           # which needs the history, not just the checked-out commit.
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Get or create an OCIR Repository
-        uses: oracle-actions/get-ocir-repository@v1.2.1
+        uses: oracle-actions/get-ocir-repository@e1f311d25f47e64619459cbf79b99cd05fd8595d # v1.2.1
         id: get-ocir-repository
         env:
           OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
@@ -57,7 +57,7 @@ jobs:
           compartment: ${{ secrets.OCI_COMPARTMENT_OCID }}
 
       - name: Log into OCIR
-        uses: oracle-actions/login-ocir@v1.2.1
+        uses: oracle-actions/login-ocir@f3bf26a0a3fcb7cfe437c605fd5394f05258714f # v1.2.1
         id: login-ocir
         env:
           OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
@@ -96,7 +96,7 @@ jobs:
       # separate gha cache scopes keep the builds from evicting each other.
       - name: Build and push backend
         if: steps.backend.outputs.exists != 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.backend
@@ -107,7 +107,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=backend
 
       - name: Build and push web
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.web
@@ -118,7 +118,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=web
 
       - name: Build and push mcp
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.mcp
@@ -143,10 +143,10 @@ jobs:
     name: Deploy
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Configure Kubectl
-        uses: oracle-actions/configure-kubectl-oke@v1.5.0
+        uses: oracle-actions/configure-kubectl-oke@77a733d79446dabe7bf0e58eb56197d33ce4dc58 # v1.5.0
         id: configure-kubectl
         env:
           OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}

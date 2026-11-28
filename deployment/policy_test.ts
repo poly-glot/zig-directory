@@ -75,3 +75,14 @@ Deno.test("only the deploy job can write, and cloud credentials stay off workflo
     "oracle-actions/configure-kubectl-oke",
   ]);
 });
+
+Deno.test("every third-party action is pinned to a full commit SHA", () => {
+  const unpinned = workflowPaths.flatMap((path) =>
+    steps(readYaml(path))
+      .map((step) => String(step.uses ?? ""))
+      .filter((uses) => uses !== "" && !uses.startsWith("./"))
+      .filter((uses) => !/@[0-9a-f]{40}$/.test(uses))
+  );
+
+  assertEquals(unpinned, []);
+});
