@@ -242,9 +242,12 @@ Response: [u8 ready][u64 links][u64 sites][u64 hosts][u64 domains]
 
 `ready` is 0 until the facts index has loaded after boot. A domain suffix matches whole labels, so `tripod.com`
 covers every `*.tripod.com` host and never `nottripod.com`. Words use the search postings; a value with no
-searchable word is `invalid`. Any word held by more than 20,000 links (with all words: every word), a question that
-would visit more than 2^22 links, or a grouping with more groups than the request's scratch slab holds (2^17 in
-32 MiB) is `too_broad`: the question is refused, never answered in part. Religion bits follow islam, christianity,
+searchable word is `invalid`. No word's postings are read past 20,000 links. With all words the rarest readable word
+drives and the others are checked link by link; when no word can drive (every word over 20,000 links, or with any
+words, one), the words are checked on each link the other filters match. More than 4,096 such links (on a larger
+store, every such question with no other filter), a question that would visit more than 2^22 links, or a grouping
+with more groups than the request's scratch slab holds (2^17 in 32 MiB) is `too_broad`: the question is refused,
+never answered in part. Religion bits follow islam, christianity,
 judaism, hinduism, buddhism, sikhism, taoism, jainism, bahai, shinto, paganism (`RELIGIONS` in the generated
 client). An entity name matches a whole person or organisation name the link carries, ignoring ASCII case.
 
