@@ -19,10 +19,10 @@ patches:
 images:
 - name: dmozdb-backend
   newName: lhr.ocir.io/lrhvckxzwf3l/zig-directory
-  newTag: e2d12ba90af1f2e400bb3be20933b64097abff1d-backend
+  newTag: da7af870ee775988a3b0816e049ad5ccdc28636b-backend
 - name: dmozdb-mcp
   newName: lhr.ocir.io/lrhvckxzwf3l/zig-directory
-  newTag: 0afde3b09b577bb14fde078567cdb6be6438cb25-mcp
+  newTag: da7af870ee775988a3b0816e049ad5ccdc28636b-mcp
 - name: dmozdb-web
   newName: lhr.ocir.io/lrhvckxzwf3l/zig-directory
-  newTag: 0afde3b09b577bb14fde078567cdb6be6438cb25-web
+  newTag: da7af870ee775988a3b0816e049ad5ccdc28636b-web
