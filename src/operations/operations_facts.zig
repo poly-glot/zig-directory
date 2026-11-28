@@ -466,9 +466,13 @@ fn links_with_words_from_postings(
     assert(words.tokens.len > 0);
     var allowed: facts_index.IdSet = .empty;
     if (words.match == .any) {
+        // One word over the cap sends the question to the candidate pass, so look for it
+        // before building a union that would be thrown away.
         for (words.postings) |list| {
-            const ids = list orelse return null;
-            for (ids) |id| try allowed.put(arena, id, {});
+            if (list == null) return null;
+        }
+        for (words.postings) |list| {
+            for (list.?) |id| try allowed.put(arena, id, {});
         }
         return allowed;
     }
