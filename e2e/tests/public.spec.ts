@@ -358,3 +358,36 @@ test.describe('Deno App - Roles and facets', () => {
     await expect(page.locator('[aria-label^="Remove Tied to "]')).toBeVisible();
   });
 });
+
+test.describe('Deno App - Misspelt names', () => {
+  const misspelt = 'show me links in art category under pakiztan for islem';
+
+  test('a question with misspelt names is understood and says what it corrected', async ({ page }) => {
+    await page.goto('/search?q=' + encodeURIComponent(misspelt), { waitUntil: 'networkidle' });
+
+    await expect(page.locator('[aria-label="Remove In Arts"]')).toBeVisible();
+    await expect(page.locator('[aria-label="Remove Tied to Pakistan"]')).toBeVisible();
+    await expect(page.locator('[aria-label="Remove About Islam"]')).toBeVisible();
+    await expect(page.locator('[data-spelling-notice]')).toHaveText(
+      /Showing results for Pakistan and Islam, not pakiztan and islem\. Search for what you typed instead\./,
+    );
+  });
+
+  test('the link to what was typed runs it without correction', async ({ page }) => {
+    await page.goto('/search?q=' + encodeURIComponent(misspelt), { waitUntil: 'networkidle' });
+    await page.getByText('Search for what you typed instead').click();
+
+    await expect(page.locator('[aria-label="Remove In Arts"]')).toBeVisible();
+    await expect(page.locator('[aria-label="Remove Tied to Pakistan"]')).toHaveCount(0);
+    await expect(page.locator('[data-spelling-notice]')).toHaveCount(0);
+  });
+
+  test('a correctly spelt question carries no notice', async ({ page }) => {
+    await page.goto('/search?q=' + encodeURIComponent('links in pakistan'), {
+      waitUntil: 'networkidle',
+    });
+
+    await expect(page.locator('[aria-label="Remove Tied to Pakistan"]')).toBeVisible();
+    await expect(page.locator('[data-spelling-notice]')).toHaveCount(0);
+  });
+});

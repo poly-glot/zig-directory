@@ -11,6 +11,12 @@ export interface Relaxation extends Chip {
   links: number;
 }
 
+export interface SpellingNotice {
+  corrected: string[];
+  typed: string[];
+  literalHref: string;
+}
+
 export interface Suggestion {
   heading: string;
   chips: Chip[];

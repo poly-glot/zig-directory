@@ -27,6 +27,7 @@ const vocabulary: QueryVocabulary = {
   countryOf: (phrase) => COUNTRIES[phrase.toLowerCase()],
   religionOf: (word) => RELIGIONS[word.toLowerCase()],
   isCommon: (word) => COMMON.has(word),
+  correct: () => undefined,
 };
 
 const ARTS = 3;

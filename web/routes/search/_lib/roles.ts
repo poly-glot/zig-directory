@@ -1,3 +1,5 @@
+import { createSpeller } from "../../../lib/spelling.ts";
+
 const ROLE_CATEGORIES: Record<string, readonly string[]> = {
   politicians: [
     "politicians",
@@ -90,4 +92,13 @@ export function roleOf(phrase: string): string | undefined {
 
 export function roleCategories(role: string): readonly string[] {
   return ROLE_CATEGORIES[role] ?? [];
+}
+
+const ROLE_SPELLER = createSpeller([
+  ...Object.keys(ROLE_CATEGORIES).map((name) => ({ name, key: name })),
+  ...Object.entries(SINGULAR_ROLE).map(([name, key]) => ({ name, key })),
+]);
+
+export function correctRole(phrase: string): string | undefined {
+  return ROLE_SPELLER.correct(phrase);
 }

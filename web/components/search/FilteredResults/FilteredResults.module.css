@@ -19,6 +19,12 @@
   border-color: var(--ink);
 }
 
+.spelling {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 0 0 16px;
+}
+
 .plain {
   color: var(--muted);
   font-size: 13px;

@@ -28,6 +28,7 @@ import {
 } from "./_lib/facets.ts";
 import {
   canonicalQuery,
+  capitalised,
   constraintsOf,
   isOnlyAGuessedRole,
   linkQueryFor,
@@ -36,6 +37,7 @@ import {
   neighbourChip,
   rankedQuery,
   recognise,
+  recogniseTolerantly,
   type Target,
   typedTargets,
   type Understanding,
@@ -50,6 +52,7 @@ import type {
   LinkCounts,
   Relaxation,
   Sort,
+  SpellingNotice,
   Suggestion,
 } from "./_lib/types.ts";
 import Hero from "../../components/search/Hero/Hero.tsx";
@@ -60,6 +63,7 @@ import FilteredResults, {
 
 interface Filtered {
   counts: LinkCounts;
+  spelling?: SpellingNotice;
   chips: Chip[];
   relaxations: Relaxation[];
   suggestions: Suggestion[];
@@ -105,9 +109,12 @@ function emptyData(q: string, sort: Sort, cat: number, year: number): Data {
   };
 }
 
-async function understand(q: string): Promise<Understanding> {
+async function understand(
+  q: string,
+  literal: boolean,
+): Promise<Understanding> {
   const vocabulary = await queryVocabulary();
-  const typed = typedTargets(q, vocabulary);
+  const typed = typedTargets(q, vocabulary, !literal);
   if (typed.error) return { targets: [], words: [], error: typed.error };
 
   const phrases = namePhrases(typed.text, vocabulary);
@@ -117,7 +124,9 @@ async function understand(q: string): Promise<Understanding> {
   const names = new Map(
     matches ? phrases.map((phrase, i) => [phrase, matches[i]] as const) : [],
   );
-  return recognise(typed.text, typed.targets, vocabulary, names);
+  return literal
+    ? recognise(typed.text, typed.targets, vocabulary, names)
+    : recogniseTolerantly(typed, vocabulary, names);
 }
 
 async function withCategoryPath(
@@ -180,13 +189,29 @@ async function suggestionsFor(
   return suggestions;
 }
 
+function spellingNotice(
+  understanding: Understanding,
+  query: string,
+): SpellingNotice | undefined {
+  const corrections = understanding.corrections ?? [];
+  if (corrections.length === 0) return undefined;
+
+  return {
+    corrected: corrections.map((c) => capitalised(c.to)),
+    typed: corrections.map((c) => c.from),
+    literalHref: searchHref({ q: query, literal: "1" }),
+  };
+}
+
 async function buildTargetedResult(
   base: Data,
   understanding: Understanding,
   after: number,
   watch: Stopwatch,
+  literal: boolean,
 ): Promise<Data> {
   const client = getClient();
+  const keep: Record<string, string> = literal ? { literal: "1" } : {};
   const resolved = await watch.time(
     "category",
     () => withCategoryPath(client, understanding.targets),
@@ -210,7 +235,7 @@ async function buildTargetedResult(
   const constraints = constraintsOf(targets, words, label);
   const chips = constraints.map((c) => ({
     label: c.label,
-    href: searchHref({ q: canonicalQuery(c.targets, c.words) }),
+    href: searchHref({ q: canonicalQuery(c.targets, c.words), ...keep }),
   }));
   const relaxable = result.total === 0 && constraints.length > 1;
   const relaxed = relaxable
@@ -230,6 +255,7 @@ async function buildTargetedResult(
     ...base,
     filtered: {
       suggestions,
+      spelling: spellingNotice(understanding, base.query),
       counts: {
         total: result.total,
         sites: result.sites,
@@ -244,7 +270,11 @@ async function buildTargetedResult(
       words,
       links: result.links,
       nextHref: result.nextAfterId > 0
-        ? searchHref({ q: base.query, after: String(result.nextAfterId) })
+        ? searchHref({
+          q: base.query,
+          after: String(result.nextAfterId),
+          ...keep,
+        })
         : undefined,
     },
   };
@@ -328,9 +358,10 @@ export const handler = define.handlers<Data>({
     try {
       const watch = stopwatch();
       if (url.searchParams.get("plain") !== "1") {
+        const literal = url.searchParams.get("literal") === "1";
         const understanding = await watch.time(
           "understand",
-          () => understand(q),
+          () => understand(q, literal),
         );
         const base = emptyData(q, sort, cat, year);
         if (understanding.error) {
@@ -343,6 +374,7 @@ export const handler = define.handlers<Data>({
             understanding,
             after,
             watch,
+            literal,
           );
           const nothingFiledAsRole = data.filtered?.counts.total === 0 &&
             isOnlyAGuessedRole(q, understanding.targets);
@@ -397,6 +429,7 @@ export default define.page<typeof handler>(function SearchPage(props) {
           summary={<FilteredCount counts={filtered.counts} />}
         />
         <FilteredResults
+          spelling={filtered.spelling}
           chips={filtered.chips}
           plainHref={filtered.plainHref}
           relaxations={filtered.relaxations}
