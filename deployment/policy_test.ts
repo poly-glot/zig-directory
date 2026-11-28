@@ -61,19 +61,32 @@ Deno.test("only the deploy job can write, and cloud credentials stay off workflo
   assertEquals(cd.jobs.cd.permissions, { contents: "write" });
   assertEquals(cd.env, undefined);
   assertEquals(cd.jobs.ci.env, undefined);
-  assertEquals(cd.jobs.cd.env, undefined);
 
-  const credentialed = steps(cd).filter((step) =>
-    "OCI_CLI_KEY_CONTENT" in (step.env ?? {})
+  const credentialKey = "OCI_CLI_KEY_CONTENT";
+  assert(credentialKey in cd.jobs.cd.env);
+
+  const credentialedCi = cd.jobs.ci.steps.filter((step: Document) =>
+    credentialKey in (step.env ?? {})
   );
-  const credentialedUses = credentialed.map((step) =>
-    String(step.uses).split("@")[0]
+  assertEquals(
+    credentialedCi.map((step: Document) => String(step.uses).split("@")[0]),
+    ["oracle-actions/get-ocir-repository", "oracle-actions/login-ocir"],
   );
-  assertEquals(credentialedUses, [
-    "oracle-actions/get-ocir-repository",
-    "oracle-actions/login-ocir",
-    "oracle-actions/configure-kubectl-oke",
-  ]);
+});
+
+Deno.test("every kubectl step runs with the OCI credentials its kubeconfig shells out for", () => {
+  const cd = readYaml(".github/workflows/cd.yaml");
+
+  for (
+    const [name, job] of Object.entries(cd.jobs as Record<string, Document>)
+  ) {
+    for (const step of job.steps ?? []) {
+      if (!String(step.run ?? "").includes("kubectl")) continue;
+      const credentialed = "OCI_CLI_KEY_CONTENT" in (step.env ?? {}) ||
+        "OCI_CLI_KEY_CONTENT" in (job.env ?? {});
+      assert(credentialed, `${name}: ${step.name}`);
+    }
+  }
 });
 
 Deno.test("every third-party action is pinned to a full commit SHA", () => {
