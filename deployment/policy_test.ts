@@ -48,6 +48,11 @@ Deno.test("cd serialises deploys and waits for the rollouts", () => {
     String(step.run ?? "").includes("rollout status")
   );
   assertEquals(rollouts.length, 1);
+  assert(String(rollouts[0].run).includes("statefulset/dmozdb"));
+  assert(
+    String(rollouts[0].run).indexOf("statefulset/dmozdb") <
+      String(rollouts[0].run).indexOf("deployment/web"),
+  );
   assert(String(rollouts[0].run).includes("deployment/web"));
   assert(String(rollouts[0].run).includes("deployment/mcp"));
   assert(String(rollouts[0].run).includes("--timeout"));

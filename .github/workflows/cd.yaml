@@ -202,7 +202,8 @@ jobs:
           # The actual deploy — always runs regardless of the bookkeeping above.
           kubectl apply -k .
 
-      - name: Wait for the web and mcp rollouts
+      - name: Wait for the backend, web and mcp rollouts
         run: |
+          kubectl --namespace dmozdb rollout status statefulset/dmozdb --timeout=1200s
           kubectl --namespace dmozdb rollout status deployment/web --timeout=300s
           kubectl --namespace dmozdb rollout status deployment/mcp --timeout=300s
