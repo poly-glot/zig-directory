@@ -11,7 +11,7 @@ import {
   type SearchResult,
 } from "../../lib/dmoz-client.ts";
 import { embedQuery } from "../../lib/embedder.ts";
-import { searchFailure } from "./_lib/failure.ts";
+import { searchFailureMessage } from "./_lib/failure.ts";
 import { tokensFor } from "./_lib/highlight.tsx";
 import {
   buildHref,
@@ -369,11 +369,10 @@ export const handler = define.handlers<Data>({
       });
       return timed(data, watch);
     } catch (e) {
-      const failure = searchFailure(e);
       return page({
         ...emptyData(q, sort, cat, year),
-        error: failure.error,
-      }, { status: failure.status });
+        error: searchFailureMessage(e),
+      });
     }
   },
 });
