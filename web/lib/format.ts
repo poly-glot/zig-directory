@@ -21,6 +21,34 @@ export function pageCount(
   return Math.min(Math.ceil(total / pageSize) || 1, maxPages);
 }
 
+const COUNT_WORDS = [
+  "No",
+  "One",
+  "Two",
+  "Three",
+  "Four",
+  "Five",
+  "Six",
+  "Seven",
+  "Eight",
+  "Nine",
+  "Ten",
+  "Eleven",
+  "Twelve",
+  "Thirteen",
+  "Fourteen",
+  "Fifteen",
+  "Sixteen",
+  "Seventeen",
+  "Eighteen",
+  "Nineteen",
+  "Twenty",
+];
+
+export function countInWords(count: number): string {
+  return COUNT_WORDS[count] ?? count.toLocaleString();
+}
+
 export function pad2(n: number): string {
   return n.toString().padStart(2, "0");
 }
