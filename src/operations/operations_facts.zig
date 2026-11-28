@@ -69,10 +69,39 @@ fn check_entity_write(db: *Directory, write: *const EntityWrite) !EntityWriteRes
     return .ok;
 }
 
-/// No mode reads a word's postings past the cap ranked search uses. `all_within_budget` asks
-/// for every word like `all`, and differs only when every word is too common to read: it
-/// answers empty where `all` refuses the question as too broad.
+/// No mode reads a word's postings past the cap ranked search uses. When the postings cannot
+/// answer, the words are checked link by link on the links the rest of the question matches.
+/// `all_within_budget` asks for every word like `all`, and differs only where that check is
+/// too broad too: it answers empty where `all` refuses the question.
 pub const WordsMatch = enum(u8) { any = 0, all = 1, all_within_budget = 2 };
+
+// The words of a question are checked by point lookup on at most this many links the rest of
+// the question matches; past it the question is too broad. A link costs a lookup per word
+// until one decides. Warm, checking 2,263 links for one word took 4.4 ms on the 92k store
+// (ReleaseSafe), so this many cost about 8 ms a word. Cold, the links are checked in id order,
+// so one word's lookups walk its own leaves in order and read each at most once. A 16 KiB leaf
+// holds about 500 keys, so a word with about 52,000 postings ("art", extrapolated to the
+// 3.04M-link store) reads about 100 leaves, and a word on every link at most this many: about
+// 1 s at an assumed 0.25 ms a read, inside the 1,500 ms the search monitor allows a targeted
+// question.
+pub const word_check_candidates_max: u32 = 4096;
+
+comptime {
+    assert(word_check_candidates_max > 0);
+    assert(word_check_candidates_max <= facts_index.links_visited_max);
+}
+
+const Words = struct {
+    tokens: []const []const u8,
+    // A token's postings, ascending, or null when it has more than the cap.
+    postings: []const ?[]const u64,
+    match: WordsMatch,
+};
+
+const WordsBudget = struct {
+    postings_cap: u32,
+    candidates_max: u32,
+};
 
 pub const LinkQuery = struct {
     facts: facts_index.Query = .{},
@@ -226,19 +255,27 @@ pub fn query_links(
     request: *const LinkQuery,
     arena: std.mem.Allocator,
 ) !LinkQueryResult {
+    return query_links_within(db, request, arena, .{
+        .postings_cap = search.postings_per_token_max,
+        .candidates_max = word_check_candidates_max,
+    });
+}
+
+fn query_links_within(
+    db: *Directory,
+    request: *const LinkQuery,
+    arena: std.mem.Allocator,
+    budget: WordsBudget,
+) !LinkQueryResult {
+    assert(budget.postings_cap > 0);
+    assert(budget.candidates_max > 0);
     if (!db.facts.ready.load(.acquire)) return not_ready;
 
     var query = request.facts;
     query.groups_max = facts_index.groups_max_for(db.scratch_pool.slab_bytes);
     var allowed: facts_index.IdSet = .empty;
     if (request.words.len > 0) {
-        allowed = try links_with_words(
-            db,
-            request.words,
-            request.words_match,
-            arena,
-            search.postings_per_token_max,
-        );
+        allowed = try links_with_words(db, request, arena, budget);
         query.allowed_ids = &allowed;
     }
     if (request.words.len == 0) assert(query.allowed_ids == null);
@@ -374,80 +411,139 @@ pub fn match_names(
     return true;
 }
 
-/// No word's postings are read past `postings_cap`, the cap ranked search uses. `any` needs
-/// every list whole, so one word over the cap makes the question too broad; `all` drives from
-/// the rarest list and is too broad only when every word is over the cap.
+/// The links holding the words, reading no word's postings past `budget.postings_cap`. The
+/// postings answer when they can; otherwise the question's other filters are what bound the
+/// work, and the words are checked on each link those filters match.
 fn links_with_words(
     db: *Directory,
-    words: []const u8,
-    match: WordsMatch,
+    request: *const LinkQuery,
     arena: std.mem.Allocator,
-    postings_cap: usize,
+    budget: WordsBudget,
 ) !facts_index.IdSet {
-    assert(words.len > 0);
-    assert(postings_cap > 0);
-    const tokens = try distinct_tokens(words, arena);
+    assert(request.words.len > 0);
+    assert(budget.postings_cap > 0);
+    const tokens = try distinct_tokens(request.words, arena);
     assert(tokens.len <= query_words_max);
     if (tokens.len == 0) return error.NoSearchableWords;
-    if (match != .any) {
-        const allowed = try links_with_all_words_within_budget(db, tokens, arena, postings_cap);
-        if (allowed) |found| return found;
-        if (match == .all) return error.PostingsCapExceeded;
-        return .empty;
+
+    var postings: [query_words_max]?[]const u64 = @splat(null);
+    for (tokens, postings[0..tokens.len]) |token, *list| {
+        const tree = db.links_index_tree();
+        list.* = search.postings_for_token(tree, token, arena, budget.postings_cap) catch |err|
+            switch (err) {
+                error.PostingsCapExceeded => null,
+                else => return err,
+            };
+        if (list.*) |ids| assert(ids.len <= budget.postings_cap);
+    }
+    const words: Words = .{
+        .tokens = tokens,
+        .postings = postings[0..tokens.len],
+        .match = request.words_match,
+    };
+    if (try links_with_words_from_postings(db, &words, arena)) |found| return found;
+
+    const facts = &request.facts;
+    const candidates_max = budget.candidates_max;
+    return links_with_words_among_matches(db, facts, &words, arena, candidates_max) catch |err|
+        switch (err) {
+            error.TooBroad => {
+                if (words.match == .all_within_budget) return .empty;
+                return err;
+            },
+            else => return err,
+        };
+}
+
+/// What the postings answer alone, or null when they cannot: `any` needs every list whole,
+/// and `all` needs one to drive from, its rarest, checking the other words link by link.
+fn links_with_words_from_postings(
+    db: *Directory,
+    words: *const Words,
+    arena: std.mem.Allocator,
+) !?facts_index.IdSet {
+    assert(words.tokens.len == words.postings.len);
+    assert(words.tokens.len > 0);
+    var allowed: facts_index.IdSet = .empty;
+    if (words.match == .any) {
+        // One word over the cap sends the question to the candidate pass, so look for it
+        // before building a union that would be thrown away.
+        for (words.postings) |list| {
+            if (list == null) return null;
+        }
+        for (words.postings) |list| {
+            for (list.?) |id| try allowed.put(arena, id, {});
+        }
+        return allowed;
     }
 
-    var allowed: facts_index.IdSet = .empty;
-    for (tokens) |token| {
-        const tree = db.links_index_tree();
-        const ids = try search.postings_for_token(tree, token, arena, postings_cap);
-        for (ids) |id| try allowed.put(arena, id, {});
+    const rarest = rarest_postings(words.postings) orelse return null;
+    for (rarest) |id| {
+        if (try link_holds_words(db, words, id)) try allowed.put(arena, id, {});
     }
+    assert(allowed.count() <= rarest.len);
     return allowed;
 }
 
-/// The links holding every token, reading no token's postings past `postings_cap`. The
-/// rarest token's links are the candidates; a token too common to read is checked link by
-/// link with a point lookup. When every token is that common there is no list to drive from,
-/// and the answer is null: the words are too broad to count within the budget.
-fn links_with_all_words_within_budget(
-    db: *Directory,
-    tokens: []const []const u8,
-    arena: std.mem.Allocator,
-    postings_cap: usize,
-) !?facts_index.IdSet {
-    assert(tokens.len > 0);
-    assert(postings_cap > 0);
-    assert(tokens.len <= query_words_max);
-    var lists: [query_words_max]?[]const u64 = @splat(null);
-    var rarest: ?usize = null;
-    for (tokens, 0..) |token, index| {
-        lists[index] = search.postings_for_token(
-            db.links_index_tree(),
-            token,
-            arena,
-            postings_cap,
-        ) catch |err| switch (err) {
-            error.PostingsCapExceeded => null,
-            else => return err,
-        };
-        const list = lists[index] orelse continue;
-        if (rarest == null or list.len < lists[rarest.?].?.len) rarest = index;
-    }
-
-    const driver = rarest orelse return null;
-    var allowed: facts_index.IdSet = .empty;
-    for (lists[driver].?) |id| {
-        var held = true;
-        for (tokens, 0..) |token, index| {
-            if (index == driver) continue;
-            if (try link_has_token(db, lists[index], token, id)) continue;
-            held = false;
-            break;
+fn rarest_postings(postings: []const ?[]const u64) ?[]const u64 {
+    assert(postings.len > 0);
+    assert(postings.len <= query_words_max);
+    var rarest: ?[]const u64 = null;
+    for (postings) |list| {
+        const ids = list orelse continue;
+        if (rarest) |shortest| {
+            if (ids.len >= shortest.len) continue;
         }
-        if (held) try allowed.put(arena, id, {});
+        rarest = ids;
     }
-    assert(allowed.count() <= lists[driver].?.len);
+    return rarest;
+}
+
+/// Of the links the question's other filters match, those holding the words. More than
+/// `candidates_max` such links is error.TooBroad, which is also what a question with no other
+/// filter gets on any store larger than that.
+fn links_with_words_among_matches(
+    db: *Directory,
+    facts: *const facts_index.Query,
+    words: *const Words,
+    arena: std.mem.Allocator,
+    candidates_max: u32,
+) !facts_index.IdSet {
+    assert(candidates_max > 0);
+    assert(facts.allowed_ids == null);
+    const candidates = try db.facts.matching_link_ids(
+        db.io,
+        db.allocator,
+        arena,
+        facts.*,
+        candidates_max,
+    );
+    assert(candidates.len <= candidates_max);
+
+    var allowed: facts_index.IdSet = .empty;
+    try allowed.ensureTotalCapacity(arena, @intCast(candidates.len));
+    for (candidates) |id| {
+        if (try link_holds_words(db, words, id)) allowed.putAssumeCapacity(id, {});
+    }
+    assert(allowed.count() <= candidates.len);
     return allowed;
+}
+
+/// Whether link `id` holds the words: every one for `all`, at least one for `any`. It stops
+/// at the first word that decides, so a link costs a lookup per word at most.
+fn link_holds_words(db: *Directory, words: *const Words, id: u64) !bool {
+    assert(words.tokens.len == words.postings.len);
+    assert(id != 0);
+    const every = words.match != .any;
+    for (words.tokens, words.postings) |token, list| {
+        const held = try link_has_token(db, list, token, id);
+        if (every) {
+            if (!held) return false;
+        } else {
+            if (held) return true;
+        }
+    }
+    return every;
 }
 
 /// Whether link `id` is listed under `token`: by the token's postings when they were read,
@@ -562,10 +658,11 @@ test "category views rebuilt inside a request survive that request's scratch sla
     try testing.expectEqual(@as(u64, 1), (try second).total);
 }
 
-// Goal: the budgeted word filter answers what the unbounded one does while a word is too
-// common to read, and nothing once every word is. Method: five links share "common", two of
-// them also say "rare"; ask with a cap above every list, with a cap of two (so "common" is
-// checked by point lookup) and with a cap of one (so both are over).
+// Goal: the word filter answers what the unbounded one does while a word is too common to
+// read, and still while every word is, as long as the links to check fit the bound. Method:
+// five links share "common", two of them also say "rare"; ask with a cap above every list,
+// with a cap of two (so "common" is checked by point lookup) and with a cap of one (so both
+// are over and the five links are checked one by one).
 test "words within a budget match every word, by point lookup when a word is too common" {
     var temporary_directory = testing.tmpDir(.{});
     defer temporary_directory.cleanup();
@@ -600,31 +697,41 @@ test "words within a budget match every word, by point lookup when a word is too
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const tokens = [_][]const u8{ "common", "rare" };
+    const every_link: u32 = 5;
 
-    for ([_]usize{ 100, 2 }) |cap| {
-        const allowed = (try links_with_all_words_within_budget(db, &tokens, arena, cap)).?;
-        try testing.expectEqual(@as(u32, 2), allowed.count());
-        for (both) |id| try testing.expect(allowed.contains(id));
+    for ([_]u32{ 100, 2, 1 }) |cap| {
+        for ([_]WordsMatch{ .all, .all_within_budget }) |match| {
+            const request: LinkQuery = .{ .words = "common rare", .words_match = match };
+            const budget: WordsBudget = .{ .postings_cap = cap, .candidates_max = every_link };
+            const allowed = try links_with_words(db, &request, arena, budget);
+            try testing.expectEqual(@as(u32, 2), allowed.count());
+            for (both) |id| try testing.expect(allowed.contains(id));
+        }
     }
-    try testing.expect(try links_with_all_words_within_budget(db, &tokens, arena, 1) == null);
 
-    // Goal: `any` and `all` read no word past the cap either. Method: the same words with a
-    // cap of two; `any` needs the five "common" postings whole and refuses, `all` drives from
-    // "rare" and answers exactly; with a cap of one only the budgeted mode answers, empty.
+    // Goal: past the candidate bound the modes part: `all` refuses, the budgeted mode answers
+    // empty, and `any`, which needs every list whole, is checked link by link like `all`.
+    // Method: caps of one and two with a bound one short of the five links.
+    const one_short: WordsBudget = .{ .postings_cap = 1, .candidates_max = every_link - 1 };
     try testing.expectError(
-        error.PostingsCapExceeded,
-        links_with_words(db, "common rare", .any, arena, 2),
+        error.TooBroad,
+        links_with_words(db, &.{ .words = "common rare", .words_match = .all }, arena, one_short),
     );
-    const all_words = try links_with_words(db, "common rare", .all, arena, 2);
-    try testing.expectEqual(@as(u32, 2), all_words.count());
-    for (both) |id| try testing.expect(all_words.contains(id));
-    try testing.expectError(
-        error.PostingsCapExceeded,
-        links_with_words(db, "common rare", .all, arena, 1),
+    const budgeted = try links_with_words(
+        db,
+        &.{ .words = "common rare", .words_match = .all_within_budget },
+        arena,
+        one_short,
     );
-    const budgeted = try links_with_words(db, "common rare", .all_within_budget, arena, 1);
     try testing.expectEqual(@as(u32, 0), budgeted.count());
+    const any: LinkQuery = .{ .words = "common rare", .words_match = .any };
+    const any_capped: WordsBudget = .{ .postings_cap = 2, .candidates_max = every_link };
+    const any_answered = try links_with_words(db, &any, arena, any_capped);
+    try testing.expectEqual(@as(u32, 5), any_answered.count());
+    try testing.expectError(error.TooBroad, links_with_words(db, &any, arena, .{
+        .postings_cap = 2,
+        .candidates_max = every_link - 1,
+    }));
 
     const through_query = try answer_for(db, arena, .{
         .facts = .{ .status = null },
@@ -632,6 +739,344 @@ test "words within a budget match every word, by point lookup when a word is too
         .words_match = .all_within_budget,
     });
     try testing.expectEqual(@as(u64, 2), through_query.total);
+}
+
+const word_fixture_links: usize = 40;
+
+// The postings cap the word-check tests read with: "temple", "buddhism" and "monastery" are on
+// more links than this, "zen" is not.
+const word_fixture_cap: u32 = 2;
+
+// Arts on .jp hosts is thirteen of the forty links: the bound the tests check words within
+// sits above that and below the forty a question with nothing else to narrow it would check.
+const word_fixture_budget: WordsBudget = .{
+    .postings_cap = word_fixture_cap,
+    .candidates_max = 16,
+};
+
+comptime {
+    assert(word_fixture_budget.candidates_max < word_fixture_links);
+}
+
+const WordFixture = struct {
+    arts: u64,
+    society: u64,
+    ids: [word_fixture_links]u64,
+};
+
+/// Forty links, even ones in Arts and odd ones in Society, two in three on a .jp host.
+fn build_word_fixture(db: *Directory) !WordFixture {
+    const top = try category.create_category(
+        db,
+        0,
+        .{ .name = "Top", .slug = "top", .description = "" },
+    );
+    var fixture: WordFixture = .{
+        .arts = try category.create_category(
+            db,
+            top,
+            .{ .name = "Arts", .slug = "arts", .description = "" },
+        ),
+        .society = try category.create_category(
+            db,
+            top,
+            .{ .name = "Society", .slug = "society", .description = "" },
+        ),
+        .ids = undefined,
+    };
+    var url_buffer: [64]u8 = undefined;
+    var title_buffer: [128]u8 = undefined;
+    for (&fixture.ids, 0..) |*id, index| {
+        const parent = if (index % 2 == 0) fixture.arts else fixture.society;
+        const top_level = if (index % 3 == 0) "com" else "jp";
+        const url = try std.fmt.bufPrint(
+            &url_buffer,
+            "http://site{d}.example.{s}/",
+            .{ index, top_level },
+        );
+        const title = try word_fixture_title(&title_buffer, index);
+        id.* = try link_operations.create_link(
+            db,
+            parent,
+            .{ .url = url, .title = title, .description = "" },
+        );
+    }
+    assert(fixture.arts != fixture.society);
+    assert(std.sort.isSorted(u64, &fixture.ids, {}, std.sort.asc(u64)));
+    return fixture;
+}
+
+/// "temple" on three links in four, "buddhism" on four in five, "monastery" on three Society
+/// links and "zen" on two Arts links on .jp hosts.
+fn word_fixture_title(buffer: []u8, index: usize) ![]const u8 {
+    assert(index < word_fixture_links);
+    assert(buffer.len >= 64);
+    var writer: std.Io.Writer = .fixed(buffer);
+    try writer.print("Site {d}", .{index});
+    if (index % 4 != 3) try writer.writeAll(" temple");
+    if (index % 5 != 4) try writer.writeAll(" buddhism");
+    if (index % 14 == 1) try writer.writeAll(" monastery");
+    if (index == 2) try writer.writeAll(" zen");
+    if (index == 8) try writer.writeAll(" zen");
+    return writer.buffered();
+}
+
+/// The fixture's links in `category_id` on a .jp host whose titles hold the words, ascending:
+/// what reading every stored link says, the oracle the word check must agree with.
+fn word_fixture_scan(
+    db: *Directory,
+    fixture: *const WordFixture,
+    category_id: u64,
+    words: *const Words,
+    out: *[word_fixture_links]u64,
+) ![]const u64 {
+    var len: usize = 0;
+    for (fixture.ids) |id| {
+        const link = (try link_operations.get_link(db, id)).?;
+        if (link.category_id != category_id) continue;
+        if (std.mem.indexOf(u8, link.url.slice(), ".jp/") == null) continue;
+        if (!title_holds_words(link.title.slice(), words)) continue;
+        out[len] = id;
+        len += 1;
+    }
+    assert(std.sort.isSorted(u64, out[0..len], {}, std.sort.asc(u64)));
+    return out[0..len];
+}
+
+fn title_holds_words(title: []const u8, words: *const Words) bool {
+    assert(title.len > 0);
+    assert(words.tokens.len > 0);
+    const every = words.match != .any;
+    for (words.tokens) |word| {
+        const held = std.mem.indexOf(u8, title, word) != null;
+        if (every) {
+            if (!held) return false;
+        } else {
+            if (held) return true;
+        }
+    }
+    return every;
+}
+
+fn answer_within(
+    db: *Directory,
+    arena: std.mem.Allocator,
+    request: LinkQuery,
+    budget: WordsBudget,
+) !facts_index.Answer {
+    const result = try query_links_within(db, &request, arena, budget);
+    try testing.expect(result.ready);
+    assert(result.answer.page.len <= request.facts.page_limit);
+    assert(result.links.len <= result.answer.page.len);
+    return result.answer;
+}
+
+/// The rows, the count alone, the groups and every page of `request` all agree with
+/// `expected`.
+fn expect_word_answers(
+    db: *Directory,
+    arena: std.mem.Allocator,
+    request: LinkQuery,
+    expected: []const u64,
+) !void {
+    assert(expected.len <= word_fixture_links);
+    const budget = word_fixture_budget;
+    const expected_total: u64 = expected.len;
+    const rows = try answer_within(db, arena, request, budget);
+    try testing.expectEqual(expected_total, rows.total);
+    try testing.expectEqual(expected.len, rows.page.len);
+    for (expected, rows.page) |id, row| try testing.expectEqual(id, row.link_id);
+
+    var count_only = request;
+    count_only.facts.page_limit = 0;
+    const counted = try answer_within(db, arena, count_only, budget);
+    try testing.expectEqual(expected_total, counted.total);
+
+    var grouped = request;
+    grouped.facts.group_by = .host;
+    grouped.facts.group_limit = word_fixture_links;
+    const by_host = try answer_within(db, arena, grouped, budget);
+    var grouped_links: u64 = 0;
+    for (by_host.groups) |group| grouped_links += group.links;
+    try testing.expectEqual(expected_total, by_host.total);
+    try testing.expectEqual(expected_total, grouped_links);
+    try testing.expectEqual(expected.len, by_host.groups.len);
+
+    var paged = request;
+    paged.facts.page_limit = 3;
+    var seen: usize = 0;
+    for (0..expected.len + 1) |_| {
+        const page = try answer_within(db, arena, paged, budget);
+        try testing.expectEqual(expected_total, page.total);
+        for (page.page) |row| {
+            try testing.expectEqual(expected[seen], row.link_id);
+            seen += 1;
+        }
+        if (page.next_after_id == 0) break;
+        paged.facts.after_id = page.next_after_id;
+    }
+    try testing.expectEqual(expected.len, seen);
+}
+
+// Goal: a question whose words are all too common to read, but whose category and country
+// bound the links to check, is answered exactly, and its rows, its count alone, its groups
+// and its pages agree. Method: with a cap of two, "temple" and "buddhism" are both over it;
+// compare every form of the answer for Arts on .jp hosts with a scan of the stored links, for
+// `all` and for `any`.
+test "words all too common to read are checked on the links a category and country bound" {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const db = try Directory.open_test_instance(testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    try load_facts_index(db);
+    const fixture = try build_word_fixture(db);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tokens = [_][]const u8{ "temple", "buddhism" };
+    for ([_]WordsMatch{ .all, .any }, [_]usize{ 10, 13 }) |match, expected_len| {
+        const words: Words = .{ .tokens = &tokens, .postings = &.{ null, null }, .match = match };
+        var expected_buffer: [word_fixture_links]u64 = undefined;
+        const arts = fixture.arts;
+        const expected = try word_fixture_scan(db, &fixture, arts, &words, &expected_buffer);
+        try testing.expectEqual(expected_len, expected.len);
+
+        const request: LinkQuery = .{
+            .facts = .{ .category_id = fixture.arts, .country = "JP".*, .page_limit = 50 },
+            .words = "temple buddhism",
+            .words_match = match,
+        };
+        try expect_word_answers(db, arena, request, expected);
+    }
+}
+
+// Goal: the same words with nothing else to bound them are still refused as too broad, never
+// answered in part, and the budgeted mode answers them empty. Method: forty links against a
+// bound of sixteen, with the default status filter and with none.
+test "words all too common to read are refused when nothing else bounds the links" {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const db = try Directory.open_test_instance(testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    try load_facts_index(db);
+    _ = try build_word_fixture(db);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const approved: ?u8 = @intFromEnum(schema.LinkStatus.approved);
+    for ([_]?u8{ approved, null }) |status| {
+        for ([_]WordsMatch{ .all, .any }) |match| {
+            const request: LinkQuery = .{
+                .facts = .{ .status = status },
+                .words = "temple buddhism",
+                .words_match = match,
+            };
+            try testing.expectError(
+                error.TooBroad,
+                query_links_within(db, &request, arena, word_fixture_budget),
+            );
+        }
+        const budgeted = try answer_within(db, arena, .{
+            .facts = .{ .status = status },
+            .words = "temple buddhism",
+            .words_match = .all_within_budget,
+        }, word_fixture_budget);
+        try testing.expectEqual(@as(u64, 0), budgeted.total);
+    }
+}
+
+// Goal: the candidate bound is exact: as many links to check as the bound are answered, one
+// more is refused. Method: count Arts on .jp hosts without words, then ask with the bound at
+// that count and one below it.
+test "words are checked on as many links as the bound and refused past it" {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const db = try Directory.open_test_instance(testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    try load_facts_index(db);
+    const fixture = try build_word_fixture(db);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const facts: facts_index.Query = .{ .category_id = fixture.arts, .country = "JP".* };
+    const candidates = (try answer_for(db, arena, .{ .facts = facts })).total;
+    try testing.expectEqual(@as(u64, 13), candidates);
+
+    const request: LinkQuery = .{
+        .facts = facts,
+        .words = "temple buddhism",
+        .words_match = .all,
+    };
+    const at_bound = try answer_within(db, arena, request, .{
+        .postings_cap = word_fixture_cap,
+        .candidates_max = @intCast(candidates),
+    });
+    try testing.expectEqual(@as(u64, 10), at_bound.total);
+    try testing.expectError(error.TooBroad, query_links_within(db, &request, arena, .{
+        .postings_cap = word_fixture_cap,
+        .candidates_max = @intCast(candidates - 1),
+    }));
+}
+
+// Goal: a question with one word rare enough to read and one too common is driven by the rare
+// word's postings as before, so the candidate bound never applies to it. Method: "zen" is on
+// two links and "temple" on thirty; with a cap of two and a bound of one link to check, the
+// question is answered exactly with a category and country and with nothing else.
+test "one readable word still drives a question whose other word is too common" {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const db = try Directory.open_test_instance(testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    try load_facts_index(db);
+    const fixture = try build_word_fixture(db);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const one_link: WordsBudget = .{ .postings_cap = word_fixture_cap, .candidates_max = 1 };
+    const bounded: facts_index.Query = .{ .category_id = fixture.arts, .country = "JP".* };
+    for ([_]facts_index.Query{ bounded, .{} }) |facts| {
+        const answer = try answer_within(db, arena, .{
+            .facts = facts,
+            .words = "zen temple",
+            .words_match = .all,
+        }, one_link);
+        try testing.expectEqual(@as(u64, 2), answer.total);
+        try testing.expectEqual(fixture.ids[2], answer.page[0].link_id);
+        try testing.expectEqual(fixture.ids[8], answer.page[1].link_id);
+    }
+}
+
+// Goal: words that are on no link the other filters match give an empty, successful answer.
+// Method: "monastery" is on three Society links only, over the cap of two; ask for it, alone
+// and with "temple", in Arts on .jp hosts, as rows and as a count.
+test "words on none of the bounded links answer empty, not an error" {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const db = try Directory.open_test_instance(testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    try load_facts_index(db);
+    const fixture = try build_word_fixture(db);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "monastery", "monastery temple" }) |words| {
+        const request: LinkQuery = .{
+            .facts = .{ .category_id = fixture.arts, .country = "JP".* },
+            .words = words,
+            .words_match = .all,
+        };
+        try expect_word_answers(db, arena, request, &.{});
+    }
 }
 
 // Goal: the live facts index follows creates, moves, edits, deletes and status changes, and a
