@@ -819,6 +819,34 @@ pub const FactsIndex = struct {
         return self.evaluate(arena, &request);
     }
 
+    /// Every link `request` matches, ascending, for a caller that filters them further by
+    /// what the index does not hold. More than `matches_max` is error.TooBroad, raised at the
+    /// first match past it, so a question that nothing narrows stops after that many matches
+    /// instead of after every visit it is allowed.
+    pub fn matching_link_ids(
+        self: *FactsIndex,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        request: Query,
+        matches_max: u32,
+    ) ![]const u64 {
+        assert(matches_max > 0);
+        var every_match = request;
+        every_match.group_by = .none;
+        every_match.page_limit = matches_max;
+        every_match.after_id = 0;
+
+        const held = try self.lock_current(io, gpa);
+        defer self.unlock_current(io, held);
+        var evaluator = try self.evaluator_for(arena, &every_match);
+        evaluator.matches_max = matches_max;
+        try evaluator.visit_candidates();
+        assert(evaluator.matches <= matches_max);
+        assert(evaluator.page_len == evaluator.matches);
+        return evaluator.page_ids[0..evaluator.page_len];
+    }
+
     /// The ids come from `scratch` and are the caller's to free; `gpa` is for the views, as
     /// in `query`.
     pub fn subtree_link_ids(
@@ -1822,11 +1850,28 @@ const Evaluator = struct {
     matches_after_cursor: u64 = 0,
     visited: u64 = 0,
     visited_max: u64 = links_visited_max,
+    matches_max: u64 = std.math.maxInt(u64),
     groups_limit: u32 = groups_max,
     tallies: std.AutoHashMapUnmanaged(u64, Tally) = .empty,
     group_sites: std.AutoHashMapUnmanaged(GroupSite, void) = .empty,
 
     fn run(self: *Evaluator) !Answer {
+        try self.visit_candidates();
+        const paged = try self.page();
+        assert(paged.rows.len <= self.query.page_limit);
+        return .{
+            .total = self.matches,
+            .sites = self.site_set.count(),
+            .hosts = self.host_set.count(),
+            .domains = self.domain_set.count(),
+            .categories = self.category_orders.count() + self.categories_unplaced.count(),
+            .groups = try self.top_groups(),
+            .page = paged.rows,
+            .next_after_id = paged.next_after_id,
+        };
+    }
+
+    fn visit_candidates(self: *Evaluator) !void {
         switch (self.driver()) {
             .none => {},
             .all => try self.visit_every_link(),
@@ -1841,23 +1886,11 @@ const Evaluator = struct {
             },
         }
         assert(self.matches <= self.visited);
+        assert(self.matches <= self.matches_max);
         assert(self.matches_after_cursor <= self.matches);
         assert(self.site_set.count() <= self.matches);
         assert(self.host_set.count() <= self.matches);
         assert(self.domain_set.count() <= self.host_set.count());
-
-        const paged = try self.page();
-        assert(paged.rows.len <= self.query.page_limit);
-        return .{
-            .total = self.matches,
-            .sites = self.site_set.count(),
-            .hosts = self.host_set.count(),
-            .domains = self.domain_set.count(),
-            .categories = self.category_orders.count() + self.categories_unplaced.count(),
-            .groups = try self.top_groups(),
-            .page = paged.rows,
-            .next_after_id = paged.next_after_id,
-        };
     }
 
     /// The narrowest set of candidates the query's filters allow: an exact key (an entity
@@ -1961,6 +1994,7 @@ const Evaluator = struct {
         if (self.visited > self.visited_max) return error.TooBroad;
         const ties = self.admit(id, fact) orelse return;
         self.matches += 1;
+        if (self.matches > self.matches_max) return error.TooBroad;
         self.offer_to_page(id);
         self.site_set.set(fact.site);
         self.host_set.set(fact.host);
@@ -2417,6 +2451,22 @@ fn expect_drivers_agree_with_a_scan(
         try testing.expectEqual(expected.len, answer.total);
         try testing.expectEqual(expected.len, answer.page.len);
         for (expected, answer.page) |id, row| try testing.expectEqual(id, row.link_id);
+
+        const matching = try index.matching_link_ids(
+            io,
+            testing.allocator,
+            arena,
+            request,
+            paged.page_limit,
+        );
+        try testing.expectEqualSlices(u64, expected, matching);
+        if (expected.len == 0) continue;
+        const one_short: u32 = @intCast(expected.len - 1);
+        if (one_short == 0) continue;
+        try testing.expectError(
+            error.TooBroad,
+            index.matching_link_ids(io, testing.allocator, arena, request, one_short),
+        );
     }
 }
 
