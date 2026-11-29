@@ -32,7 +32,6 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       ISSUE_TITLE: "Search monitor failing"
-      PROBE_OUTPUT: ${{ runner.temp }}/search-probe.txt
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Check out code
@@ -46,6 +45,7 @@ jobs:
       - name: Probe production search
         id: probe
         run: |
+          PROBE_OUTPUT="${RUNNER_TEMP}/search-probe.txt"
           STATUS=0
           deno run --allow-net --allow-env --no-config web/scripts/search-probe.ts \
             > "$PROBE_OUTPUT" 2>&1 || STATUS="$?"
@@ -59,6 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          PROBE_OUTPUT="${RUNNER_TEMP}/search-probe.txt"
           BODY="${RUNNER_TEMP}/search-monitor-body.md"
           {
             printf 'The search monitor failed: %s\n\n' "$RUN_URL"
