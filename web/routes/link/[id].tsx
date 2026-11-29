@@ -1,4 +1,4 @@
-import { page } from "fresh";
+import { HttpError, page } from "fresh";
 import { define } from "../../utils.ts";
 import { getClient, type Link } from "../../lib/dmoz-client.ts";
 import { formatLongDateOrDash, pad7, safeHostname } from "../../lib/format.ts";
@@ -56,7 +56,10 @@ export const handler = define.handlers<Data>({
       client,
       ctx.params.id,
       ctx.state.user,
-    );
+    ).catch((e) => {
+      console.error("link page: backend unavailable:", e);
+      throw new HttpError(503);
+    });
     if (loaded instanceof Response) return loaded;
 
     const link = loaded;

@@ -24,10 +24,71 @@ Run `cd web && deno task check` (fmt check, lint, type-check). For any user-visi
 
 ## Request guards (`web/main.ts`)
 
-Four root pieces run around every route. Their reasons live here, not in the code.
+Five root pieces run around every route. Their reasons live here, not in the code.
 
 - DO: **Keep the body cap in `lib/body-limit.ts`.** `REQUEST_BODY_MAX_BYTES` is 64 KiB: the largest legitimate body is a form of a few hundred bytes or a bulk-action list of at most 200 ids. Over it answers 413 before a route calls `formData()` or `json()`. A body with no `Content-Length` is counted, not trusted.
 - DO: **Set browser headers only in `lib/security-headers.ts`.** The CSP is applied in production builds only, because the vite dev server injects un-nonced styles. It uses the nonce Fresh renders into its inline scripts and styles, so there is no `unsafe-inline`. It deliberately sets no `form-action`: the OAuth consent form posts to this origin and then redirects to the client's `redirect_uri`, and Chromium enforces `form-action` on that redirect. Headers are rebuilt onto a new `Response` because `Response.redirect()` headers are immutable.
 - NEVER: **Add `style=` or an inline `<script>` to a page.** Both are blocked in production by that policy.
 - DO: **List calls default to approved links.** The `list*` methods of `DmozClient` send `approved` unless the caller passes `status`, and admin, backfill and dashboard callers opt out with `"any"` or an explicit status. A new public list call is therefore safe by default.
 - DO: **Keep `PublicApp` as the app class.** Fresh decodes route params with `decodeURI` before any middleware runs, so `/category/%FF` throws a `URIError` out of `handler()`. `PublicApp` turns that into a 400 with the security headers. Reject a bad id or cursor with a 400 and its reason; never clamp or coerce it (`parseEntityId`, `pageSize` and `afterCursor` return `undefined` for that).
+
+## Backend client (`web/lib/dmoz-client.ts`)
+
+The wire has no request id: dmozdb answers the frames on one connection strictly in order, one at a time, and each of its reactor threads owns the connections it accepted. One connection per pod therefore meant one backend request at a time per pod, and a 300 ms search held every page queued behind it.
+
+- DO: **Send through lanes.** `DmozClient` holds `DMOZDB_POOL_SIZE` lanes (default 4, valid 1 to 16; anything else throws when the client is built). A lane owns one connection, its FIFO of awaited responses, its read buffer and its send chain. A request goes to the lane with the fewest unsettled requests, lowest index on a tie. FIFO matching is per lane only.
+- NEVER: **Rely on wire order across two requests.** Two calls started together can land on different lanes and be served in either order. `await` a write before the read that depends on it; every caller did so when lanes were introduced.
+- DO: **Reset one lane, not the client.** A timeout, a read or write error, or a server close with requests outstanding closes that lane's connection and rejects only that lane's written requests with "connection lost". Each reset logs one line to stderr: `{"dmozLaneReset":<index>,"reason":"…","rejected":<n>}`. The server closing an idle lane (it does after 30 s) rejects nothing and is not logged.
+- DO: **Skip a request that settled before its turn.** A request that timed out while waiting in the send chain is never written, and a frame is written in a loop until every byte is accepted.
+- DO: **Fail fast on age, not on count.** A lane is stuck when its oldest unsettled request has been unsettled for longer than `BUSY_AFTER_MS` (4 s). A new request prefers a lane that is not stuck, fewest unsettled first, and is rejected at once only when every lane is stuck. The first version cut off at 32 unsettled requests per lane; under 400 virtual users against a backend answering in a few milliseconds that shed 12.8% of pages (5,103 rejections in 45 s) where the single-connection client had served the same load with none, because a burst of 128 clears in well under a second. How long a request would wait is the signal; how many are waiting is not.
+- DO: **Keep the count cap as a memory bound only.** `LANE_IN_FLIGHT_MAX` is 256 per lane. A lane at the cap takes no more, and when no lane can take a request the call is rejected the same way.
+- The rejection is a `DmozError` whose status is `BACKEND_BUSY_STATUS` (0x100, outside the one-byte wire range, so it can never collide with a generated `Status`). Test for it with `isBackendBusy(e)`; `/api/v1` answers 503.
+- DO: **Retry a lost read once.** Only an op in `READ_ONLY_OPS` is retried, only after a connect failure or a "connection lost" that arrived before any byte of its response, and only inside the original timeout budget. `READ_ONLY_OPS` is an allow-list, so a new op is not retried until someone adds it; never add an op that changes state. Where the retry goes depends on why the lane was lost:
+  - a plain disconnect (server close, read or write error, connect error) retries on the same lane, which reconnects. This covers the server closing an idle connection as a frame is being written;
+  - a timeout means the backend is already slow, so the reads queued behind it are retried only on another lane that is not stuck, and fail with "connection lost" when there is none. Retrying them all on the reconnected lane doubled the load on a backend that was struggling. The request that timed out is never retried.
+- NEVER: **Put a request on `awaiting` without writing its frame on the lane's current connection.** A response is matched to the head of `awaiting`, so one entry with no frame behind it hands every later response to the wrong caller: one visitor receives another's data until a timeout resets the lane. The read loop can see the server hang up in the microtask gap between `connected()` returning and `write` resuming, so `write` re-checks that the connection it was given is still the lane's before it queues the request, and a failed write on a replaced connection removes its entry.
+- DO: **Check the response op.** dmozdb echoes the request's op byte at offset 4 of every response header, error frames included (`dispatch` in `src/binary_protocol.zig` passes `op_byte` to every writer, an unknown op answers `invalid` under the op it was sent, and zigstore's `processFrames` does the same for a frame shorter than its header). A response whose op is not the head request's resets the lane with reason "response op mismatch" rather than resolve the wrong caller.
+- DO: **Bound the connect.** A connect is abandoned when its lane is reset, which a request's timeout does, so a blackholed address holds a lane for one request timeout and not until the OS gives up. The abort signal is passed to `Deno.connect`, and a socket that still arrives is closed.
+- DO: **Keep the timeout message specific.** It names the operation from `OP_NAME` and the elapsed milliseconds.
+
+### Access log (`web/lib/access-log.ts`)
+
+- DO: **Register `accessLog` first in `main.ts`,** so its time covers every other middleware and it sees the final status.
+- It opens an `AsyncLocalStorage` scope (`lib/backend-timing.ts`) per request; `DmozClient.request` adds to it. `dbCalls` counts client calls, `dbMs` sums their durations (parallel calls overlap, so it can exceed `ms`), and `dbWaitMs` sums the time each frame waited in the client before it was fully written.
+- One JSON line per request goes to stdout with `access: true`. `ip` is the first `X-Forwarded-For` address, else the socket's; `xff` is the raw header, kept until we know what the ingress sends. That first address is client-supplied and is for reading logs only: `clientAddress` in `lib/rate-limit.ts` stays the one used for limits.
+- `/healthz` exactly (`/healthz/backend` is public, does backend work and is logged), `/_fresh/`, `/assets/` and paths ending in a static file extension are neither logged nor timed.
+- `Server-Timing` gains `db` and `total`. A stage name the route already set (search sets its own `total`) is kept, not duplicated, because `scripts/search-probe.ts` reads the route's value.
+- A thrown error is logged with status 500 (an `HttpError` with its own status) and rethrown.
+
+## Page data cache (`web/lib/data-cache.ts`)
+
+dmozdb answers about 10 requests a second on the full store, and a home page costs 5 backend calls, a category page 3 to 6 and a search 2 to 3 plus an embedding. `DataCache.cached(key, { ttlMs, staleMs }, loader)` holds the answers in the web process: one load per key however many callers wait, fresh for `ttlMs`, then the stale value at once while one refresh runs, and the stale value for as long as refreshes fail, up to `staleMs` after it was loaded. A failed refresh is retried after another `ttlMs`, not on every request. A failed load is never stored. Each instance has a named entry limit and evicts the least recently used.
+
+| Cache | Lives in | Key | ttl | stale | entries |
+| --- | --- | --- | --- | --- | --- |
+| Home bundle | `lib/home-data.ts` | one | 60 s | 1 h | 1 |
+| Category listing | `routes/category/_lib/categoryPage.ts` | path, page | 60 s | 1 h | 500 |
+| Related categories | same | category id | 30 min | 6 h | 5,000 |
+| Search results | `routes/search/_lib/searchPage.ts` | query, `plain`, `literal`, `after` | 2 min | 30 min | 300 |
+| Query embeddings | `lib/embedder.ts` | ranked query text | none | none | 1,000 |
+
+- DO: **Cache only what every visitor sees alike.** These loaders use the list calls that default to approved links and never read `ctx.state`. The header, the footer, the link page (it has a per-viewer visibility check), admin, dashboard, submit and `/api` are not cached.
+- NEVER: **Put `state.user`, a role or a non-approved link behind `cached`.** The value is handed to the next visitor as it is.
+- DO: **Key by what changes the backend answer, and shape the rest per request.** `sort` and `tag` on a category page and `sort`, `cat` and `year` on a search reorder or filter rows already held, so they are applied after the cache and cannot multiply its keys. Every page past the offset cap shares one key.
+- DO: **Throw for an outcome that must not be stored.** An unknown category, a "too broad" search, a query the page refuses, and neighbours or link facts that are still loading all throw out of the loader; returning an empty value would pin it for a whole ttl.
+- DO: **Name the errors that are an answer, with `isAuthoritative`.** A category the backend no longer has is a fact, not an outage: the category cache passes the same `NotFound`/`Invalid` test the page uses for 404, so a failed refresh with that error drops the stale entry and the next request is a 404. Without it a deleted or moved category kept answering 200 for the whole stale window.
+- DO: **Refuse to store a degraded value, with `isStorable`.** The home and category loaders tolerate a failed sub-call (stats, category names, the children of Top) and report `degraded`. A degraded value goes to the caller that loaded it when there is nothing stale, otherwise the stale entry is served; it is never stored, so one backend blip cannot pin a half-empty page for a ttl.
+- DO: **Accept the trade-off knowingly.** An approved, edited or removed link can take up to the ttl to show, per pod, and up to `staleMs` while the backend is failing. Nothing invalidates an entry early.
+- The loaders live in `_lib/*.ts` and `lib/*.ts`, not in the route files, because a route file imports CSS modules and `deno test` cannot load those. For the same reason these modules take shared types from `lib/types.ts` and `routes/category/_lib/types.ts`, never from a component file.
+
+## Status codes and crawlers
+
+- DO: **Answer 503 with `Retry-After: 30` and `Cache-Control: no-store` when the backend fails and nothing stale can be served** (`UNAVAILABLE` in `lib/page-status.ts`), on home, category, search and the link page. A 200 error page teaches a crawler that the error text is the content.
+- DO: **Answer 404 for a category the backend does not have.** On the category page that is the backend's `NotFound` or `Invalid` status: a path it cannot parse names no category either. Every other failure is a 503, never "Category not found".
+- A "too broad" search and a query the page cannot understand stay 200: the visitor fixes those, a retry does not. A backend `Invalid` answer to a search is the same kind of thing and renders the no-results state with 200; a 503 with `Retry-After` would invite retries of a request that can never succeed. None of these is cached.
+- `routes/_error.tsx` renders a thrown error inside the site shell with the status of an `HttpError`, or 500. Fresh stops logging thrown errors once an error route exists, so the route logs `ctx.error` itself for a status of 500 or above. Throw `HttpError(503)` for a backend failure a route cannot render around.
+- `static/robots.txt` keeps crawlers out of `/search`, `/api/`, the signed-in areas and the `sort` and `tag` variants of a page. A crawler was requesting about 90 `/search?q=in:<path>` pages a minute.
+- DO: **Leave category pagination crawlable.** There is no sitemap, so `?page=N` is the only path to links past the first 50 of a category: no `Disallow` for it, no `nofollow` on the pager, no `noindex` on the page.
+- DO: **Set `ctx.state.robots = NOINDEX_FOLLOW`** on search pages and on a category URL that carries `sort` or `tag`, and put `rel="nofollow"` on links that only re-sort, filter or search (tag chips, search chips and suggestions).
+- A search served from the cache writes no search log line; the access log counts that traffic. A background refresh times itself with its own stopwatch, never the one of the request that triggered it.
+- `warmSearchModels()` in `main.ts` loads the embedder and the query vocabulary at start, so the first search on a new pod does not pay for the model load. It logs a failure and carries on.

@@ -6,6 +6,14 @@ spec:
   # Stateless SSR; the HPA owns the replica count (min 2). 2 here is just the
   # pre-HPA starting point.
   replicas: 2
+  # A new pod must be Ready before an old one is taken away, so a rollout never
+  # drops below the running replica count and a bad image stalls with the old
+  # pods still serving.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: web
@@ -18,6 +26,9 @@ spec:
       # service-link env var; the frontend sets DMOZDB_PORT itself, so disable
       # the legacy links to avoid the clobber.
       enableServiceLinks: false
+      # Must exceed the 10 s preStop below, or the kubelet cuts the sleep short.
+      # The time after it buys nothing today: see the preStop comment.
+      terminationGracePeriodSeconds: 40
       # Spread replicas across both nodes when possible so a node loss doesn't
       # take the whole frontend down.
       affinity:
@@ -66,27 +77,44 @@ spec:
                 secretKeyRef:
                   name: mcp-jwt-signing-key
                   key: public-key-jwk
-          # /healthz returns 200 only when the backend is reachable, so it gates
-          # startup and readiness (don't serve traffic without a backend). For
-          # liveness we only check the web process itself — a backend blip must
-          # not trigger a restart storm of the frontend.
+          # /healthz answers for the web process alone and never calls the
+          # backend: a dmozdb restart (a minute, or fifteen without its derived
+          # snapshot) must not pull every web pod out of the ingress or
+          # crash-loop new ones. Pages render their own "directory service
+          # unavailable" state meanwhile. Backend health is /healthz/backend,
+          # which the deploy smoke test and the monitor read; no probe does.
           startupProbe:
             httpGet:
               path: /healthz
               port: 8000
             periodSeconds: 3
+            timeoutSeconds: 3
             failureThreshold: 20
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8000
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
           livenessProbe:
             tcpSocket:
               port: 8000
             periodSeconds: 15
             failureThreshold: 3
+          # The pod keeps serving for 10 s after it is marked Terminating, the
+          # time Traefik needs to notice the endpoint is gone. That sleep is the
+          # only thing protecting requests in flight: Fresh's generated
+          # _fresh/compiled-entry.js calls Deno.serve() with no abort signal and
+          # keeps no handle to the server, and nothing listens for SIGTERM, so
+          # the process exits the moment the signal arrives and a request still
+          # running then is cut. A request must therefore finish inside the
+          # 10 s. Draining on SIGTERM needs an entry file of our own. The
+          # runtime image is debian:bookworm-slim, which has /bin/sleep.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "10"]
           resources:
             requests:
               memory: "512Mi"
@@ -131,3 +159,14 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
+---
+# A node drain may evict one web pod at a time, never the last one serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: web

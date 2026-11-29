@@ -120,7 +120,9 @@ function ListingsSection(
           ? (
             <div class="banner">
               No listings match the current filters.{" "}
-              <a href={clearHref} class="under">Clear filters</a>.
+              <a href={clearHref} class="under" rel="nofollow">
+                Clear filters
+              </a>.
             </div>
           )
           : (

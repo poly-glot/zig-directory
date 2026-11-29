@@ -1,25 +1,35 @@
-type ProbePath = "ranked" | "targeted" | "categories";
+type ProbePath =
+  | "ranked"
+  | "targeted"
+  | "categories"
+  | "home_page"
+  | "category_page";
 
 interface Probe {
   path: ProbePath;
   route: string;
 }
 
-interface Sample {
-  path: ProbePath;
-  route: string;
+interface Timing {
   status: number;
   wallMs: number;
   stages: Record<string, number>;
+  error?: string;
 }
+
+type Sample = Probe & Timing;
 
 const BASE = Deno.env.get("BASE") ?? "https://directory.junaid.guru";
 const ROUNDS = Number(Deno.env.get("PROBE_ROUNDS") ?? 2);
+const REQUEST_TIMEOUT_MS = 10_000;
+const BACKEND_HEALTH_ROUTE = "/healthz/backend";
 
 const P95_BUDGET_MS: Record<ProbePath, number> = {
   ranked: Number(Deno.env.get("BUDGET_RANKED_MS") ?? 2000),
   targeted: Number(Deno.env.get("BUDGET_TARGETED_MS") ?? 1500),
   categories: Number(Deno.env.get("BUDGET_CATEGORIES_MS") ?? 500),
+  home_page: Number(Deno.env.get("BUDGET_HOME_PAGE_MS") ?? 1500),
+  category_page: Number(Deno.env.get("BUDGET_CATEGORY_PAGE_MS") ?? 1500),
 };
 
 const ranked = (q: string): Probe => ({
@@ -50,6 +60,8 @@ const PROBES: readonly Probe[] = [
   categories("chess"),
   categories("origami"),
   categories("lighthouses"),
+  { path: "home_page", route: "/" },
+  { path: "category_page", route: "/category/arts" },
 ];
 
 function stagesOf(header: string | null): Record<string, number> {
@@ -64,19 +76,43 @@ function stagesOf(header: string | null): Record<string, number> {
   return stages;
 }
 
-async function sample(probe: Probe): Promise<Sample> {
+async function timedGet(route: string): Promise<Timing> {
   const started = performance.now();
-  const response = await fetch(BASE + probe.route, {
-    headers: { "user-agent": "search-probe" },
-  });
-  await response.arrayBuffer();
 
-  return {
-    ...probe,
-    status: response.status,
-    wallMs: performance.now() - started,
-    stages: stagesOf(response.headers.get("server-timing")),
-  };
+  try {
+    const response = await fetch(BASE + route, {
+      headers: { "user-agent": "search-probe" },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    await response.arrayBuffer();
+
+    return {
+      status: response.status,
+      wallMs: performance.now() - started,
+      stages: stagesOf(response.headers.get("server-timing")),
+    };
+  } catch (error) {
+    return {
+      status: 0,
+      wallMs: performance.now() - started,
+      stages: {},
+      error: error instanceof Error ? error.name : String(error),
+    };
+  }
+}
+
+async function sample(probe: Probe): Promise<Sample> {
+  return { ...probe, ...await timedGet(probe.route) };
+}
+
+const answered = (t: Timing): boolean => t.status >= 200 && t.status < 300;
+
+function firstProbePerPath(probes: readonly Probe[]): Probe[] {
+  const firsts = new Map<ProbePath, Probe>();
+  for (const probe of probes) {
+    if (!firsts.has(probe.path)) firsts.set(probe.path, probe);
+  }
+  return [...firsts.values()];
 }
 
 function percentile(sorted: readonly number[], fraction: number): number {
@@ -110,19 +146,37 @@ function summarise(path: ProbePath, samples: readonly Sample[]) {
   };
 }
 
+for (const probe of firstProbePerPath(PROBES)) await sample(probe);
+
 const samples: Sample[] = [];
 for (let round = 0; round < ROUNDS; round++) {
   for (const probe of PROBES) samples.push(await sample(probe));
 }
 
-const failed = samples.filter((s) => s.status !== 200);
+const backendHealth = {
+  route: BACKEND_HEALTH_ROUTE,
+  ...await timedGet(BACKEND_HEALTH_ROUTE),
+};
+console.log(
+  JSON.stringify({
+    check: backendHealth.route,
+    status: backendHealth.status,
+    ms: Math.round(backendHealth.wallMs),
+  }),
+);
+
+const failed = [...samples, backendHealth].filter((t) => !answered(t));
 const byPath = Map.groupBy(samples, (s) => s.path);
 const summaries = [...byPath].map(([path, group]) => summarise(path, group));
 
 for (const summary of summaries) console.log(JSON.stringify(summary));
 for (const failure of failed) {
   console.error(
-    JSON.stringify({ failed: failure.route, status: failure.status }),
+    JSON.stringify({
+      failed: failure.route,
+      status: failure.status,
+      error: failure.error,
+    }),
   );
 }
 

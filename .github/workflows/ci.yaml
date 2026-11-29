@@ -2,15 +2,14 @@ name: "CI"
 
 # The three tier gates, the same ones the local Stop hook runs. cd.yaml builds
 # and deploys; this only ever reads. Triggers mirror cd.yaml so a change is
-# gated on the same events that would ship it.
+# gated on the same events that would ship it. A push to main is gated by
+# cd.yaml calling this workflow, so the deploy waits for these jobs on the
+# same commit.
 on:
-  push:
-    branches:
-      - main
-      - master
   pull_request:
     branches:
       - main
+  workflow_call:
 
 permissions:
   contents: read
@@ -39,7 +38,7 @@ jobs:
       ZIG_VERSION: "0.16.0"
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Installed the same way Dockerfile.backend does it, rather than through
       # a third-party action, so both paths drift together.
@@ -51,7 +50,7 @@ jobs:
           echo "$HOME/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
 
       - name: Cache the Zig package and build cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cache/zig
@@ -78,12 +77,12 @@ jobs:
       DMOZDB_HOST: 127.0.0.1
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Pinned to the version the gate was verified against. Dockerfile.web
       # pins its own (2.8.1) for the shipped binary; cd.yaml exercises that.
       - name: Set up Deno
-        uses: denoland/setup-deno@v2
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: "2.9.7"
           cache: true
@@ -110,10 +109,10 @@ jobs:
         working-directory: mcp
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           enable-cache: true
           cache-dependency-glob: mcp/uv.lock
@@ -136,3 +135,18 @@ jobs:
       # undescribed parameter, no unbounded integer. Needs no running server.
       - name: pytest
         run: uv run pytest -q
+
+  policy:
+    name: deployment and workflow policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: "2.9.7"
+
+      - name: deno test deployment
+        run: deno test --no-config --allow-read deployment/policy_test.ts

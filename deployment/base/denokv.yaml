@@ -18,8 +18,10 @@ spec:
       enableServiceLinks: false
       containers:
         - name: denokv
-          # Pin to a digest/version once confirmed against the cluster.
-          image: ghcr.io/denoland/denokv:latest
+          # The digest production was already running under :latest, so the
+          # pin changes no bytes; the pod restarts once because its template
+          # changed. Bump it deliberately: this pod holds accounts and sessions.
+          image: ghcr.io/denoland/denokv@sha256:27ffd3fd85da69e05cfa653415fbb46cdddc04f452095b3530a8474b7b9221cc
           # Global --sqlite-path precedes the `serve` subcommand. The access
           # token is read from the secret via env and substituted into args by
           # kubelet ($(VAR) expansion); the same token is handed to the web

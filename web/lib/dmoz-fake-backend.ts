@@ -4,6 +4,12 @@ export interface FakeFrame {
   connection: number;
 }
 
+export const hangUp = Symbol("hang up");
+
+export type FakeReply = Uint8Array | typeof hangUp | undefined;
+
+export type FakeRespond = (frame: FakeFrame) => FakeReply | Promise<FakeReply>;
+
 export interface FakeBackend {
   port: number;
   frames: FakeFrame[];
@@ -62,7 +68,7 @@ async function serveConnection(
   conn: Deno.Conn,
   connection: number,
   frames: FakeFrame[],
-  respond: (frame: FakeFrame) => Uint8Array | undefined,
+  respond: FakeRespond,
 ): Promise<void> {
   const chunk = new Uint8Array(65536);
   let pending: Uint8Array = new Uint8Array(0);
@@ -79,7 +85,8 @@ async function serveConnection(
       pending = taken.rest;
       for (const frame of taken.frames) {
         frames.push(frame);
-        const reply = respond(frame);
+        const reply = await respond(frame);
+        if (reply === hangUp) return closeQuietly(conn);
         if (reply) await conn.write(reply);
       }
     }
@@ -89,9 +96,7 @@ async function serveConnection(
   }
 }
 
-export function startFakeBackend(
-  respond: (frame: FakeFrame) => Uint8Array | undefined,
-): FakeBackend {
+export function startFakeBackend(respond: FakeRespond): FakeBackend {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const frames: FakeFrame[] = [];
   const conns: Deno.Conn[] = [];
