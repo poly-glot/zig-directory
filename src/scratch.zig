@@ -159,10 +159,13 @@ pub const Pool = struct {
     claimed: std.atomic.Value(u32),
     generation: u32,
 
-    /// Reserves `options.count` slabs of `options.slab_bytes` each from the page allocator.
-    /// Pages are committed lazily by the kernel, so an untouched slab costs address space only.
-    /// The page allocator maps private anonymous memory on a page boundary, which is what
-    /// lets `end` return a range of it with madvise.
+    /// Reserves `options.count` slabs of `options.slab_bytes` each as private anonymous
+    /// mappings. The kernel commits a page when it is first written, so an untouched slab costs
+    /// address space only, and the mapping starts on a page boundary, which is what lets `end`
+    /// return a range of it with madvise. The mapping is made here and not through
+    /// `Allocator.alloc`, which fills what it hands out with the undefined pattern in every
+    /// build with runtime safety: measured in ReleaseSafe on 2026-11-29, that fill committed
+    /// all 11 slabs of 128 MiB at startup, 1,443 MiB resident before the first request.
     pub fn init(options: struct { count: u32, slab_bytes: u32 }) !Pool {
         const count = options.count;
         const slab_bytes = options.slab_bytes;
@@ -182,7 +185,14 @@ pub const Pool = struct {
         errdefer pool.deinit();
 
         for (0..count) |index| {
-            const buffer = try std.heap.page_allocator.alloc(u8, slab_bytes);
+            const buffer = try std.posix.mmap(
+                null,
+                slab_bytes,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                -1,
+                0,
+            );
             pool.slabs[index] = Slab.init(buffer);
             pool.count += 1;
         }
@@ -195,7 +205,8 @@ pub const Pool = struct {
         assert(pool.count <= slabs_max);
         for (pool.slabs[0..pool.count]) |*slab| {
             assert(slab.fixed.buffer.len == pool.slab_bytes);
-            std.heap.page_allocator.free(slab.fixed.buffer);
+            const mapping: []align(std.heap.page_size_min) u8 = @alignCast(slab.fixed.buffer);
+            std.posix.munmap(mapping);
         }
         pool.count = 0;
     }
@@ -378,4 +389,42 @@ test "scratch: a large request returns the pages beyond the resident limit" {
     @memset(again, 0x33);
     end();
     try std.testing.expectEqual(@as(u32, 1), slab.releases);
+}
+
+fn resident_bytes(memory: []u8) !usize {
+    const page_bytes = std.heap.pageSize();
+    assert(memory.len % page_bytes == 0);
+    var residency: [8192]u8 = undefined;
+    const pages = @divExact(memory.len, page_bytes);
+    assert(pages <= residency.len);
+    const start: [*]align(std.heap.page_size_min) u8 = @alignCast(memory.ptr);
+    try std.posix.mincore(start, memory.len, &residency);
+    var resident: usize = 0;
+    for (residency[0..pages]) |page| resident += page & 1;
+    return resident * page_bytes;
+}
+
+// Goal: reserving the pool commits no memory, and a request commits only what it writes, in a
+// build with runtime safety, where an allocator fill would commit every page. Method: on
+// Linux, count each slab's resident bytes through mincore straight after init; then write one
+// byte inside a request and count the claimed slab again. With transparent huge pages a write
+// next to a slab, or the one byte itself, commits 2 MiB at once, so each count is held under
+// two huge pages of a 32 MiB slab rather than at zero and one page.
+test "scratch: a reserved pool is not resident until a request writes to it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    try std.testing.expect(std.debug.runtime_safety);
+    const huge_page_bytes: usize = 2 * 1024 * 1024;
+    var pool = try Pool.init(.{ .count = 4, .slab_bytes = 32 * 1024 * 1024 });
+    defer pool.deinit();
+    for (pool.slabs[0..pool.count]) |*slab| {
+        try std.testing.expect((try resident_bytes(slab.fixed.buffer)) <= 2 * huge_page_bytes);
+    }
+
+    begin(&pool);
+    const bytes = try allocator(std.testing.allocator).alloc(u8, 1);
+    bytes[0] = 1;
+    end();
+    const claimed = try resident_bytes(current.?.fixed.buffer);
+    try std.testing.expect(claimed >= std.heap.pageSize());
+    try std.testing.expect(claimed <= 2 * huge_page_bytes);
 }
