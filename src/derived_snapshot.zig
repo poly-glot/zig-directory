@@ -123,6 +123,17 @@ pub const Written = struct {
     }
 };
 
+/// What `Directory` knows of the file on disk.
+pub const OnDisk = struct {
+    /// What the file holds, as this process last restored or wrote it; null while it has done
+    /// neither.
+    written: ?Written = null,
+    /// Set by `recover` when the file does not hold every index at the sequence the store
+    /// booted at; the checkpointer then writes one snapshot as soon as the indexes are ready
+    /// instead of at its next interval, and clears this.
+    owed: bool = false,
+};
+
 /// What a snapshot written now, after the checkpoint at `seq`, would say about itself.
 pub fn pending(directory: *Directory, seq: u64) Written {
     assert(directory.config.data_dir.len > 0);
@@ -396,7 +407,7 @@ pub fn restore(directory: *Directory) Restored {
     // A section restores only after the header matched this store, so the file on disk is a
     // snapshot at the superblock's sequence holding at least these sections.
     if (restored.count() > 0) {
-        directory.derived_snapshot_written = written_by_restore(directory, restored);
+        directory.derived_snapshot_file.written = written_by_restore(directory, restored);
     }
     log.info(
         "derived snapshot restored at seq {d}: facts={} url_bloom={} category_vectors={} " ++
@@ -415,7 +426,7 @@ pub fn restore(directory: *Directory) Restored {
 
 fn written_by_restore(directory: *Directory, restored: Restored) Written {
     assert(restored.count() > 0);
-    assert(directory.derived_snapshot_written == null);
+    assert(directory.derived_snapshot_file.written == null);
     const binding = store_binding(directory);
     return .{
         .seq = directory.store.header.seq,
