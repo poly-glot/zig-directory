@@ -1,6 +1,7 @@
 import { page } from "fresh";
 import { define } from "../utils.ts";
-import { type Category, getClient } from "../lib/dmoz-client.ts";
+import type { Category } from "../lib/dmoz-client.ts";
+import { notFoundSuggestions } from "../lib/not-found-data.ts";
 import Eyebrow from "../components/common/Eyebrow/Eyebrow.tsx";
 import SectionHead from "../components/common/SectionHead/SectionHead.tsx";
 import CategoryRow from "../components/common/CategoryRow/CategoryRow.tsx";
@@ -14,13 +15,7 @@ interface Data {
 export const handler = define.handlers<Data>({
   async GET(ctx) {
     ctx.state.title = "Page not found";
-    let categories: Category[] = [];
-    try {
-      categories = await getClient().listRootCategories(0, 5);
-    } catch (e) {
-      console.error("404 suggestions failed:", e);
-    }
-    return page({ categories }, { status: 404 });
+    return page({ categories: await notFoundSuggestions() }, { status: 404 });
   },
 });
 

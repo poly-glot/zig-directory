@@ -20,6 +20,7 @@ interface Data {
 }
 
 const ADJACENT_LIMIT = 3;
+const NOT_FOUND_STATUS = 404;
 
 async function buildCrumbs(
   client: ReturnType<typeof getClient>,
@@ -60,7 +61,7 @@ export const handler = define.handlers<Data>({
       console.error("link page: backend unavailable:", e);
       throw new HttpError(503);
     });
-    if (loaded instanceof Response) return loaded;
+    if (loaded instanceof Response) throw new HttpError(NOT_FOUND_STATUS);
 
     const link = loaded;
     let crumbs: Crumb[] = [];

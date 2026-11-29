@@ -82,6 +82,7 @@ dmozdb answers about 10 requests a second on the full store, and a home page cos
 | Related categories | same | category id | 30 min | 6 h | 5,000 |
 | Search results | `routes/search/_lib/searchPage.ts` | query, `plain`, `literal`, `after` | 2 min | 30 min | 300 |
 | Query embeddings | `lib/embedder.ts` | ranked query text | none | none | 1,000 |
+| 404 suggestions | `lib/not-found-data.ts` | one | 5 min | 6 h | 1 |
 
 - DO: **Cache only what every visitor sees alike.** These loaders use the list calls that default to approved links and never read `ctx.state`. The header, the footer, the link page (it has a per-viewer visibility check), admin, dashboard, submit and `/api` are not cached.
 - NEVER: **Put `state.user`, a role or a non-approved link behind `cached`.** The value is handed to the next visitor as it is.
@@ -97,6 +98,8 @@ dmozdb answers about 10 requests a second on the full store, and a home page cos
 - DO: **Answer 503 with `Retry-After: 30` and `Cache-Control: no-store` when the backend fails and nothing stale can be served** (`UNAVAILABLE` in `lib/page-status.ts`), on home, category, search and the link page. A 200 error page teaches a crawler that the error text is the content.
 - DO: **Answer 404 for a category the backend does not have.** On the category page that is the backend's `NotFound` or `Invalid` status: a path it cannot parse names no category either. Every other failure is a 503, never "Category not found".
 - A "too broad" search and a query the page cannot understand stay 200: the visitor fixes those, a retry does not. A backend `Invalid` answer to a search is the same kind of thing and renders the no-results state with 200; a 503 with `Retry-After` would invite retries of a request that can never succeed. None of these is cached.
+- `routes/_404.tsx` is hit by every mistyped URL and every scanner, so its five suggested categories come from the cache and it renders without them when the backend is down and nothing is cached. A failed load is not stored, so while the backend is down each 404 still makes one attempt, shared by concurrent hits.
+- DO: **Throw `HttpError(404)` for a missing record on an HTML route.** Fresh renders `_404.tsx` for it, in the site shell. The link page does this for an id that is malformed, unknown or not visible to the viewer, so the three cases are the same response and a hidden link cannot be told from a missing one.
 - `routes/_error.tsx` renders a thrown error inside the site shell with the status of an `HttpError`, or 500. Fresh stops logging thrown errors once an error route exists, so the route logs `ctx.error` itself for a status of 500 or above. Throw `HttpError(503)` for a backend failure a route cannot render around.
 - `static/robots.txt` keeps crawlers out of `/search`, `/api/`, the signed-in areas and the `sort` and `tag` variants of a page. A crawler was requesting about 90 `/search?q=in:<path>` pages a minute.
 - DO: **Leave category pagination crawlable.** There is no sitemap, so `?page=N` is the only path to links past the first 50 of a category: no `Disallow` for it, no `nofollow` on the pager, no `noindex` on the page.
