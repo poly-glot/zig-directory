@@ -211,19 +211,22 @@ pub fn list_subtree_link_rows(
 }
 
 /// `generation_seen` is the cache's generation read before the caller drained the parent
-/// index, so a walk that raced a write is returned but not cached.
+/// index, so a walk that raced a write is returned but not cached. A caller whose drain failed
+/// passes null: its walk may be short of the categories still in the memtable, so it is
+/// returned and never cached. A list already cached was walked after a drain, and is used.
 pub fn collect_descendants_cached(
     categories_by_parent: anytype,
     root: u64,
     cache: *SubtreeCache,
     allocator: std.mem.Allocator,
-    generation_seen: Generation,
+    generation_seen: ?Generation,
 ) ![]u64 {
     if (try cache.get_descendants_copy(root, allocator)) |copy| return copy;
     const fresh = try collect_descendants(categories_by_parent, root, allocator);
     assert(fresh.len >= 1);
     assert(fresh.len <= descendants_max);
-    cache.put_descendants_copy(root, fresh, generation_seen) catch |err| {
+    const generation = generation_seen orelse return fresh;
+    cache.put_descendants_copy(root, fresh, generation) catch |err| {
         log.warn("descendants of {d} not cached: {}", .{ root, err });
     };
     return fresh;
@@ -447,4 +450,57 @@ fn expect_cached(db: *Directory, root: u64, generation: Generation) !void {
     try std.testing.expectEqual(generation, db.subtree_cache.generation_now());
     try std.testing.expectEqual(@as(u32, 1), db.subtree_cache.descendants.count());
     try std.testing.expect(db.subtree_cache.descendants.contains(root));
+}
+
+// Goal: a walk made without a drained parent index is answered and not cached, and a list
+// cached earlier is still served to such a caller. Method: walk with no generation and expect
+// an empty cache; walk with one, then again with none, and expect the cached list.
+test "collect_descendants_cached answers but does not cache a walk with no generation" {
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    var db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+
+    const categories_by_parent = db.cat_by_parent();
+    const key = schema.ParentChildKey.encode(.{ 1, 2 });
+    const value = codec.encodeU64(2);
+    try categories_by_parent.insert(&key, &value);
+
+    var cache = SubtreeCache.init(std.testing.io, std.testing.allocator);
+    defer cache.deinit();
+    const allocator = std.testing.allocator;
+
+    const undrained = try collect_descendants_cached(
+        categories_by_parent,
+        1,
+        &cache,
+        allocator,
+        null,
+    );
+    defer allocator.free(undrained);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, undrained);
+    try std.testing.expectEqual(@as(u32, 0), cache.descendants.count());
+
+    const drained = try collect_descendants_cached(
+        categories_by_parent,
+        1,
+        &cache,
+        allocator,
+        cache.generation_now(),
+    );
+    defer allocator.free(drained);
+    try std.testing.expectEqual(@as(u32, 1), cache.descendants.count());
+
+    const other_key = schema.ParentChildKey.encode(.{ 1, 3 });
+    const other_value = codec.encodeU64(3);
+    try categories_by_parent.insert(&other_key, &other_value);
+    const served = try collect_descendants_cached(
+        categories_by_parent,
+        1,
+        &cache,
+        allocator,
+        null,
+    );
+    defer allocator.free(served);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, served);
 }

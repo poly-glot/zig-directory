@@ -1092,11 +1092,14 @@ fn handle_list_subtree_links(
         .after_id = extras.after_id,
     };
 
-    const generation = db.subtree_cache.generation_now();
-    db.drain_one_memtable(
-        db.memtable_cat_by_parent(),
-        db.cat_by_parent(),
-    ) catch |err| log.warn("drain skipped before read: {}", .{err});
+    // A walk over a parent index that could not be drained may miss a category still in the
+    // memtable. It is answered, but with no generation it is not cached: the cache now lives
+    // until the next category write, so a short list would be served for as long.
+    var generation: ?subtree.Generation = db.subtree_cache.generation_now();
+    db.drain_one_memtable(db.memtable_cat_by_parent(), db.cat_by_parent()) catch |err| {
+        log.warn("parent index drain skipped: {} — this walk is not cached", .{err});
+        generation = null;
+    };
     db.drain_one_memtable(
         db.memtable_link_by_category(),
         db.link_by_category(),
