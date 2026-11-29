@@ -62,9 +62,14 @@ export interface LimiterKey {
 export interface AttemptVerdict {
   allowed: boolean;
   retryAfterSeconds: number;
+  consumed: readonly Deno.KvKey[];
 }
 
-const ALLOWED: AttemptVerdict = { allowed: true, retryAfterSeconds: 0 };
+const UNCOUNTED: AttemptVerdict = {
+  allowed: true,
+  retryAfterSeconds: 0,
+  consumed: [],
+};
 
 export function clientAddress(
   req: Request,
@@ -195,10 +200,11 @@ async function consumeKeys(
     return {
       allowed: false,
       retryAfterSeconds: secondsUntilWindowEnds(key.rule.windowMs, now),
+      consumed: [],
     };
   }
 
-  return ALLOWED;
+  return { allowed: true, retryAfterSeconds: 0, consumed };
 }
 
 export async function consumeAttempt(
@@ -211,21 +217,13 @@ export async function consumeAttempt(
   } catch (e) {
     console.error(JSON.stringify({ rateLimitFailedOpen: action }), e);
 
-    return ALLOWED;
+    return UNCOUNTED;
   }
 }
 
-export async function refundAttempt(
-  action: RateLimitedAction,
-  source: AttemptSource,
-  now: number = Date.now(),
-): Promise<void> {
-  const counters = limiterKeys(action, source).map((key) =>
-    counterKey(action, key, now)
-  );
-
+export async function refundAttempt(verdict: AttemptVerdict): Promise<void> {
   try {
-    await giveBack(await getKv(), counters);
+    await giveBack(await getKv(), verdict.consumed);
   } catch (e) {
     console.error(JSON.stringify({ rateLimitRefundLost: true }), e);
   }

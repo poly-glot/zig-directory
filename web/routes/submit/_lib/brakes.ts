@@ -1,6 +1,9 @@
 import type { DmozClient } from "../../../lib/dmoz-client.ts";
 import type { User } from "../../../lib/kv-users.ts";
-import { consumeAttempt, refundAttempt } from "../../../lib/rate-limit.ts";
+import {
+  type AttemptVerdict,
+  consumeAttempt,
+} from "../../../lib/rate-limit.ts";
 import { userIdToSubmitterId } from "../../../lib/utils.ts";
 
 export const PENDING_SUBMISSIONS_MAX = 10;
@@ -13,14 +16,19 @@ export interface SubmissionRefusal {
   retryAfterSeconds: number;
 }
 
+export interface SubmissionGate {
+  refusal?: SubmissionRefusal;
+  spent?: AttemptVerdict;
+}
+
 type SubmissionLister = Pick<DmozClient, "listMySubmissions">;
 
-export async function submissionRefusal(
+export async function submissionGate(
   client: SubmissionLister,
   user: User,
   now: number = Date.now(),
-): Promise<SubmissionRefusal | null> {
-  if (user.role === UNBRAKED_ROLE) return null;
+): Promise<SubmissionGate> {
+  if (user.role === UNBRAKED_ROLE) return {};
 
   const pending = await client.listMySubmissions(
     userIdToSubmitterId(user.id),
@@ -28,25 +36,23 @@ export async function submissionRefusal(
   );
   if (pending.links.length >= PENDING_SUBMISSIONS_MAX) {
     return {
-      message:
-        `You have ${PENDING_SUBMISSIONS_MAX} submissions awaiting review. ` +
-        "Wait for an editor to review them before sending more.",
-      retryAfterSeconds: PENDING_RETRY_AFTER_SECONDS,
+      refusal: {
+        message:
+          `You have ${PENDING_SUBMISSIONS_MAX} submissions awaiting review. ` +
+          "Wait for an editor to review them before sending more.",
+        retryAfterSeconds: PENDING_RETRY_AFTER_SECONDS,
+      },
     };
   }
 
   const verdict = await consumeAttempt("submission", { subject: user.id }, now);
-  if (verdict.allowed) return null;
+  if (verdict.allowed) return { spent: verdict };
 
   return {
-    message: "You have reached the limit of 5 submissions an hour and 20 a " +
-      "day. Nothing was saved; try again later.",
-    retryAfterSeconds: verdict.retryAfterSeconds,
+    refusal: {
+      message: "You have reached the limit of 5 submissions an hour and 20 " +
+        "a day. Nothing was saved; try again later.",
+      retryAfterSeconds: verdict.retryAfterSeconds,
+    },
   };
-}
-
-export async function refundSubmission(user: User): Promise<void> {
-  if (user.role === UNBRAKED_ROLE) return;
-
-  await refundAttempt("submission", { subject: user.id });
 }

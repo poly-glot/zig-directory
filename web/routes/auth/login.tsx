@@ -62,7 +62,7 @@ export const handler = define.handlers<Data>({
       return page({ error: "Invalid email or password", email, redirect });
     }
 
-    await refundAttempt("login", source);
+    await refundAttempt(verdict);
 
     const { cookie } = await createSession(user.id, ctx.req);
     return new Response(null, {

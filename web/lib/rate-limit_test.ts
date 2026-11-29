@@ -130,7 +130,11 @@ Deno.test({
     }
 
     const refused = await consumeAttempt("login", victim, now);
-    assertEquals(refused, { allowed: false, retryAfterSeconds: 600 });
+    assertEquals(refused, {
+      allowed: false,
+      retryAfterSeconds: 600,
+      consumed: [],
+    });
     assert((await consumeAttempt("login", other, now)).allowed);
   },
 });
@@ -161,11 +165,13 @@ Deno.test({
     const now = DAY_START + 2 * DAY_MS;
     const account = { address: NAT_GATEWAY, subject: "refund@example.com" };
 
-    for (let attempt = 0; attempt < 10; attempt++) {
-      assert((await consumeAttempt("login", account, now)).allowed);
+    let lastAllowed = await consumeAttempt("login", account, now);
+    for (let attempt = 1; attempt < 10; attempt++) {
+      lastAllowed = await consumeAttempt("login", account, now);
+      assert(lastAllowed.allowed);
     }
 
-    await refundAttempt("login", account, now);
+    await refundAttempt(lastAllowed);
     assert((await consumeAttempt("login", account, now)).allowed);
     assertEquals((await consumeAttempt("login", account, now)).allowed, false);
   },
@@ -187,7 +193,7 @@ Deno.test({
 
     assertEquals(
       await consumeAttempt("register", { address: NAT_GATEWAY }, now),
-      { allowed: false, retryAfterSeconds: 3600 },
+      { allowed: false, retryAfterSeconds: 3600, consumed: [] },
     );
   },
 });
@@ -210,10 +216,12 @@ Deno.test({
     assertEquals(await consumeAttempt("submission", user, hourOf(0)), {
       allowed: false,
       retryAfterSeconds: 3600,
+      consumed: [],
     });
     assertEquals(await consumeAttempt("submission", user, hourOf(4)), {
       allowed: false,
       retryAfterSeconds: 20 * 3600,
+      consumed: [],
     });
     assert(
       (await consumeAttempt("submission", { subject: "user-2" }, hourOf(4)))
@@ -258,9 +266,7 @@ Deno.test({
       50n,
     );
 
-    await Promise.all(
-      accounts.map((account) => refundAttempt("login", account, now)),
-    );
+    await Promise.all(verdicts.map(refundAttempt));
 
     assertEquals(
       (await kv.get<Deno.KvU64>(siteCounter("returned", now))).value?.value,
@@ -278,6 +284,28 @@ Deno.test({
   },
 });
 
+Deno.test({
+  ...kvTest,
+  name: "a refund after the window turned goes to the window it was taken in",
+  async fn() {
+    const { windowMs } = RATE_LIMITS.login[1];
+    const windowEnd = DAY_START + 8 * DAY_MS + windowMs - 1;
+    const account = { address: NAT_GATEWAY, subject: "boundary@example.com" };
+
+    const beforeTheTurn = await consumeAttempt("login", account, windowEnd);
+    const afterTheTurn = windowEnd + 2;
+    for (let failure = 0; failure < 10; failure++) {
+      assert((await consumeAttempt("login", account, afterTheTurn)).allowed);
+    }
+    await refundAttempt(beforeTheTurn);
+
+    assertEquals(
+      (await consumeAttempt("login", account, afterTheTurn)).allowed,
+      false,
+    );
+  },
+});
+
 Deno.test("a store that cannot be reached lets the attempt through", async () => {
   const kv = await getKv();
   const original = kv.atomic.bind(kv);
@@ -290,8 +318,12 @@ Deno.test("a store that cannot be reached lets the attempt through", async () =>
   try {
     const verdict = await consumeAttempt("login", { subject: "down@x.com" });
 
-    assertEquals(verdict.allowed, true);
-    await refundAttempt("login", { subject: "down@x.com" });
+    assertEquals(verdict, {
+      allowed: true,
+      retryAfterSeconds: 0,
+      consumed: [],
+    });
+    await refundAttempt({ ...verdict, consumed: [["rate_limit", "x"]] });
   } finally {
     kv.atomic = original;
     console.error = originalError;

@@ -4,9 +4,15 @@ import type { User, UserRole } from "../../../lib/kv-users.ts";
 import {
   PENDING_RETRY_AFTER_SECONDS,
   PENDING_SUBMISSIONS_MAX,
-  refundSubmission,
-  submissionRefusal,
+  submissionGate,
 } from "./brakes.ts";
+import { refundAttempt } from "../../../lib/rate-limit.ts";
+
+async function submissionRefusal(
+  ...args: Parameters<typeof submissionGate>
+) {
+  return (await submissionGate(...args)).refusal ?? null;
+}
 
 Deno.env.set("KV_PATH", ":memory:");
 
@@ -94,8 +100,9 @@ Deno.test({
     const lister = listerWith(0);
 
     for (let attempt = 0; attempt < 8; attempt++) {
-      assertEquals(await submissionRefusal(lister, user), null);
-      await refundSubmission(user);
+      const gate = await submissionGate(lister, user);
+      assertEquals(gate.refusal, undefined);
+      await refundAttempt(gate.spent!);
     }
   },
 });

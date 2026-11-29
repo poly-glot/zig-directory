@@ -59,7 +59,7 @@ export const handler = define.handlers({
         }
         const user = await authenticateUser(email, password);
         if (!user) return json({ error: "Invalid email or password" }, 401);
-        await refundAttempt("login", source);
+        await refundAttempt(verdict);
         const { cookie } = await createSession(user.id, ctx.req);
         return json({ user: sanitize(user) }, 200, { "Set-Cookie": cookie });
       }

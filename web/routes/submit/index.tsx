@@ -9,7 +9,8 @@ import Eyebrow from "../../components/common/Eyebrow/Eyebrow.tsx";
 import { EMPTY_STATE, type FormState, type Step } from "./_lib/types.ts";
 import { parseFormState, parseStep } from "./_lib/parseForm.ts";
 import { validateForStep } from "./_lib/validate.ts";
-import { refundSubmission, submissionRefusal } from "./_lib/brakes.ts";
+import { submissionGate } from "./_lib/brakes.ts";
+import { type AttemptVerdict, refundAttempt } from "../../lib/rate-limit.ts";
 import Stepper from "../../components/submit/Stepper/Stepper.tsx";
 import Step1Form from "../../components/submit/Step1Form/Step1Form.tsx";
 import Step2Form from "../../components/submit/Step2Form/Step2Form.tsx";
@@ -85,7 +86,11 @@ async function buildData(
   };
 }
 
-async function saveSubmission(user: User, state: FormState): Promise<Data> {
+async function saveSubmission(
+  user: User,
+  state: FormState,
+  spent?: AttemptVerdict,
+): Promise<Data> {
   const client = getClient();
   const targetCategoryId = state.subcategoryId > 0
     ? state.subcategoryId
@@ -98,7 +103,7 @@ async function saveSubmission(user: User, state: FormState): Promise<Data> {
     state.description,
     userIdToSubmitterId(user.id),
   ).catch(async (e) => {
-    await refundSubmission(user);
+    if (spent) await refundAttempt(spent);
     throw e;
   });
   await enrichLink(client, referenceId);
@@ -111,8 +116,8 @@ async function finalizeSubmission(
   state: FormState,
 ): Promise<Rendered<Data>> {
   try {
-    const refusal = await submissionRefusal(getClient(), user);
-    if (!refusal) return { data: await saveSubmission(user, state) };
+    const { refusal, spent } = await submissionGate(getClient(), user);
+    if (!refusal) return { data: await saveSubmission(user, state, spent) };
 
     return {
       data: await buildData(user, 4, state, { submit: refusal.message }),
