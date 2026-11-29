@@ -306,7 +306,17 @@ test.describe('Deno App - Graph neighbours', () => {
   });
 
   test('a category page lists related categories that are not its own children', async ({ page }) => {
-    const path = '/category/science/math/number_theory';
+    const slugPath = 'science/math/number_theory';
+    const path = '/category/' + slugPath;
+    const api = await page.request.get('/api/v1/neighbours?kind=category&of=' + slugPath);
+    expect(api.ok()).toBe(true);
+    const { neighbours } = await api.json();
+    test.skip(
+      neighbours.length === 0,
+      slugPath + ' has no namesake, so its related categories come only from category vectors, ' +
+        'and this store has none (run web/scripts/backfill-category-vectors.ts)',
+    );
+
     await page.goto(path, { waitUntil: 'networkidle' });
 
     const related = page.locator('[data-related-categories] li.list-row a[href^="/category/"]');
@@ -316,6 +326,22 @@ test.describe('Deno App - Graph neighbours', () => {
       links.map((link) => link.getAttribute('href') ?? '')
     );
     expect(hrefs.length).toBeGreaterThanOrEqual(1);
+    for (const href of hrefs) expect(href.startsWith(path + '/')).toBe(false);
+  });
+});
+
+test.describe('Deno App - Related categories by name', () => {
+  test('a category page lists its namesake elsewhere in the tree', async ({ page }) => {
+    const path = '/category/arts/animation/anime';
+    await page.goto(path, { waitUntil: 'networkidle' });
+
+    const related = page.locator('[data-related-categories] li.list-row a[href^="/category/"]');
+    await expect(related.first()).toBeVisible();
+
+    const hrefs = await related.evaluateAll((links) =>
+      links.map((link) => link.getAttribute('href') ?? '')
+    );
+    expect(hrefs.some((href) => href.endsWith('/anime') && !href.startsWith(path))).toBe(true);
     for (const href of hrefs) expect(href.startsWith(path + '/')).toBe(false);
   });
 });
