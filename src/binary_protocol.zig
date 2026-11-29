@@ -1983,8 +1983,10 @@ fn write_maintenance_tail(response: []u8, start: usize, jobs: *const maintenance
 }
 
 fn handle_index_health(db: *Directory, response: []u8, op_byte: u8) usize {
-    const state_snapshot = db.verifier_state.snapshot(db);
+    // The jobs are read first: the worker publishes a pass before it marks the job finished, so
+    // a job read as finished always comes with counts at least as new as that pass.
     const jobs = db.maintenance.snapshot(db.io);
+    const state_snapshot = db.verifier_state.snapshot(db);
     var offset = write_index_health_frame(&state_snapshot, response);
     offset = write_maintenance_tail(response, offset, &jobs);
     assert(offset >= response_header_size + 8 + 1 + 4 * 8 + maintenance_tail_bytes);
@@ -2563,16 +2565,18 @@ test "run_verifier (19), rebuild_index (20): asked on a reactor, run once by the
     try std.testing.expectEqual(@intFromEnum(Status.err), response[5]);
     db.start_background_threads();
 
+    // The rebuild is asked for first: the worker prefers it, so whenever its tick lands it
+    // takes the rebuild, and the wait below cannot find the verifier stuck in its place.
     db.write_mutex.lockUncancelable(db.io);
     for (0..2) |_| {
+        const rebuilt = handle_rebuild_index(db, &response, @intFromEnum(Op.rebuild_index));
+        try std.testing.expectEqual(@intFromEnum(Status.ok), response[5]);
+        try std.testing.expectEqual(response_header_size + 3 * @sizeOf(u64), rebuilt);
         const offset = handle_run_verifier(db, &response, @intFromEnum(Op.run_verifier));
         try std.testing.expectEqual(@intFromEnum(Status.ok), response[5]);
         const tail = MaintenanceTail.read(response[0..offset]);
         try std.testing.expect(tail.verifier_phase != .idle);
         try std.testing.expectEqual(@as(i64, 0), tail.verifier_finished_at);
-        const rebuilt = handle_rebuild_index(db, &response, @intFromEnum(Op.rebuild_index));
-        try std.testing.expectEqual(@intFromEnum(Status.ok), response[5]);
-        try std.testing.expectEqual(response_header_size + 3 * @sizeOf(u64), rebuilt);
     }
     wait_maintenance_running(db, .rebuild) catch |err| {
         db.write_mutex.unlock(db.io);

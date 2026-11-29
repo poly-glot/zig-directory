@@ -47,7 +47,8 @@ pub const State = struct {
         .links_rebuilt = 0,
         .queue_entries_drained = 0,
     },
-    // Wall-clock milliseconds at which the next periodic verifier pass is due. Zero means no
+    // Awake-clock milliseconds at which the next periodic verifier pass is due: the clock the
+    // worker's sleep paced the pass on, which a stepped wall clock cannot move. Zero means no
     // schedule: an instance whose worker was never started, which only runs what is requested.
     verifier_due_ms: i64 = 0,
 
@@ -90,8 +91,14 @@ pub fn schedule(db: *Directory) void {
 fn verifier_due_after(db: *Directory) i64 {
     const interval_ms: i64 = @intCast(@divFloor(db.verifier_interval_ns, std.time.ns_per_ms));
     assert(interval_ms >= 0);
-    // A clock at or before the epoch would read as "no schedule", so the result stays positive.
-    return @max(db.now_millis() +| interval_ms, 1);
+    // A reading of zero would mean "no schedule", so the result stays positive.
+    return @max(awake_millis(db) +| interval_ms, 1);
+}
+
+fn awake_millis(db: *Directory) i64 {
+    const now_ms = std.Io.Clock.awake.now(db.io).toMilliseconds();
+    assert(now_ms >= 0);
+    return now_ms;
 }
 
 /// Asks for one run. A request made while a run of the same kind is waiting or in progress is
@@ -153,7 +160,7 @@ fn claim(db: *Directory) ?Kind {
     } else if (state.verifier.phase == .pending) {
         kind = .verifier;
     } else if (state.verifier_due_ms != 0) {
-        if (db.now_millis() >= state.verifier_due_ms) kind = .verifier;
+        if (awake_millis(db) >= state.verifier_due_ms) kind = .verifier;
     }
     const claimed = state.job(kind orelse return null);
     claimed.phase = .running;
@@ -209,6 +216,28 @@ test "maintenance: requests before a tick coalesce into one run" {
     try std.testing.expect(snapshot.rebuild.finished_at > 0);
     try std.testing.expectEqual(@as(?anyerror, null), snapshot.verifier.failure);
     try std.testing.expect(db.verifier_state.last_run_at > 0);
+}
+
+// Goal: the periodic pass runs when its interval has passed, with no request, and is re-armed.
+// Method: schedule with a zero interval and tick once; then a long interval and tick again.
+test "maintenance: the periodic verifier pass runs when due and not before" {
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    var db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+
+    db.verifier_interval_ns = 0;
+    schedule(db);
+    tick_once(db);
+    try std.testing.expectEqual(@as(u64, 1), db.maintenance.verifier.run_count);
+    try std.testing.expect(db.maintenance.verifier_due_ms > 0);
+
+    db.verifier_interval_ns = std.time.ns_per_hour;
+    tick_once(db);
+    try std.testing.expectEqual(@as(u64, 2), db.maintenance.verifier.run_count);
+    tick_once(db);
+    try std.testing.expectEqual(@as(u64, 2), db.maintenance.verifier.run_count);
+    try std.testing.expectEqual(@as(u64, 0), db.maintenance.rebuild.run_count);
 }
 
 // Goal: a pass discarded because writes landed during it is recorded as a failed run and never
