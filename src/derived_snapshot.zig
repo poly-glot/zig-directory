@@ -11,6 +11,7 @@
 //! and the index in question loads by scanning, as it did before the snapshot existed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const zigstore = @import("zigstore");
 const Directory = @import("directory.zig").Directory;
@@ -105,6 +106,61 @@ pub const Restored = struct {
     }
 };
 
+/// What a snapshot file says about itself in its header: the checkpoint it was taken at, the
+/// store counts it is bound to and the sections it carries. `Directory` keeps the one for the
+/// file on disk, so a checkpoint that changed none of it does not write the file again.
+pub const Written = struct {
+    seq: u64,
+    links_by_id_count: u64,
+    categories_by_id_count: u64,
+    sections: Restored,
+
+    /// Whether the file holds every index at `seq`, so a boot at that sequence scans nothing.
+    pub fn complete_at(self: Written, seq: u64) bool {
+        assert(self.sections.count() <= section_order.len);
+        if (self.seq != seq) return false;
+        return self.sections.count() == section_order.len;
+    }
+};
+
+/// What `Directory` knows of the file on disk.
+pub const OnDisk = struct {
+    /// What the file holds, as this process last restored or wrote it; null while it has done
+    /// neither.
+    written: ?Written = null,
+    /// Set by `recover` when the file does not hold every index at the sequence the store
+    /// booted at; the checkpointer then writes one snapshot as soon as the indexes are ready
+    /// instead of at its next interval, and clears this.
+    owed: bool = false,
+};
+
+/// What a snapshot written now, after the checkpoint at `seq`, would say about itself.
+pub fn pending(directory: *Directory, seq: u64) Written {
+    assert(directory.config.data_dir.len > 0);
+    const binding = store_binding(directory);
+    const now = Written{
+        .seq = seq,
+        .links_by_id_count = binding.links_by_id_count,
+        .categories_by_id_count = binding.categories_by_id_count,
+        .sections = ready_sections(directory),
+    };
+    assert(now.sections.count() <= section_order.len);
+    return now;
+}
+
+/// Whether the file on disk already is the snapshot `now` describes. The indexes change only
+/// when a WAL entry is applied or a loader finishes, so an equal sequence and an equal set of
+/// ready sections mean equal contents; the counts are compared as well because a boot refuses
+/// a file whose counts differ from the superblock's. Measured on production on 2026-11-29: an
+/// idle hour rewrote the same 1.17 GB at sequence 3838034 in 50 s, every hour, through a page
+/// cache that had 520 MiB for the store's own pages.
+pub fn unchanged(on_disk: ?Written, now: Written) bool {
+    const last = on_disk orelse return false;
+    assert(last.sections.count() <= section_order.len);
+    assert(now.sections.count() <= section_order.len);
+    return std.meta.eql(last, now);
+}
+
 /// Every payload byte of a section passes through here, so the trailer's CRC covers exactly
 /// the bytes the reader hashes back.
 pub const SectionWriter = struct {
@@ -186,7 +242,7 @@ pub const SectionReader = struct {
 /// Writes the snapshot for every index that is ready, stamped with `seq`, the sequence the
 /// checkpoint just made durable. The temporary file is renamed over the old snapshot only once
 /// it is complete and synced, so a crash mid-write leaves the previous snapshot in place.
-pub fn write(directory: *Directory, seq: u64) !void {
+pub fn write(directory: *Directory, seq: u64) !Written {
     const io = directory.io;
     const started = std.Io.Clock.awake.now(io);
     var temporary_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -199,10 +255,12 @@ pub fn write(directory: *Directory, seq: u64) !void {
     const final_path = try path_in(directory.config.data_dir, file_name, &final_buffer);
     assert(temporary_path.len > final_path.len);
 
-    const ready = ready_sections(directory);
+    const written = pending(directory, seq);
+    assert(written.seq == seq);
+    const ready = written.sections;
     const file = try std.Io.Dir.cwd().createFile(io, temporary_path, .{ .truncate = true });
     errdefer std.Io.Dir.cwd().deleteFile(io, temporary_path) catch {};
-    try write_file(directory, file, seq, ready);
+    try write_file(directory, file, &written);
     try std.Io.Dir.cwd().rename(temporary_path, std.Io.Dir.cwd(), final_path, io);
     zigstore.snapshot.fsyncDir(directory.config.data_dir);
     assert(ready.count() <= section_order.len);
@@ -218,6 +276,7 @@ pub fn write(directory: *Directory, seq: u64) !void {
             started.untilNow(io, .awake).toMilliseconds(),
         },
     );
+    return written;
 }
 
 fn ready_sections(directory: *Directory) Restored {
@@ -232,23 +291,23 @@ fn ready_sections(directory: *Directory) Restored {
     return ready;
 }
 
-fn write_file(directory: *Directory, file: std.Io.File, seq: u64, ready: Restored) !void {
+fn write_file(directory: *Directory, file: std.Io.File, identity: *const Written) !void {
     const io = directory.io;
+    const ready = identity.sections;
     defer file.close(io);
     var buffer: [stream_buffer_bytes]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
     const writer = &file_writer.interface;
 
-    const binding = store_binding(directory);
     const header = Header{
         .magic = magic,
         .version = format_version,
         .store_format = Store.schema_def.format_version,
-        .seq = seq,
+        .seq = identity.seq,
         .model_hash = directory.link_vector_index.codebooks.hash,
         .section_count = ready.count(),
-        .links_by_id_count = binding.links_by_id_count,
-        .categories_by_id_count = binding.categories_by_id_count,
+        .links_by_id_count = identity.links_by_id_count,
+        .categories_by_id_count = identity.categories_by_id_count,
         .reserved = @splat(0),
     };
     assert(header.section_count <= section_order.len);
@@ -263,11 +322,30 @@ fn write_file(directory: *Directory, file: std.Io.File, seq: u64, ready: Restore
         // the next section's locked write from waiting on the disk.
         try writer.flush();
         try file.sync(io);
+        drop_page_cache(file);
     }
     assert(written == header.section_count);
     assert(written <= section_order.len);
     try writer.flush();
     try file.sync(io);
+    drop_page_cache(file);
+}
+
+/// Tells the kernel that the file's cached pages will not be read again. The snapshot is read
+/// once a boot and written front to back, 1.17 GB on production, where the pod's page cache is
+/// about 520 MiB (2026-11-29): left alone, its pages stay cached at the cost of store pages
+/// that every request reads. Only clean pages are dropped, so writers call this after a sync.
+/// The advice is an optimisation: a refusal is logged and the snapshot stands as written.
+fn drop_page_cache(file: std.Io.File) void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    assert(file.handle >= 0);
+    const whole_file: i64 = 0;
+    const result = linux.fadvise(file.handle, 0, whole_file, linux.POSIX_FADV.DONTNEED);
+    const errno = linux.errno(result);
+    if (errno != .SUCCESS) {
+        log.warn("derived snapshot stays in the page cache: fadvise answered {t}", .{errno});
+    }
 }
 
 fn write_section(directory: *Directory, writer: *std.Io.Writer, section: Section) !void {
@@ -292,11 +370,33 @@ fn write_section(directory: *Directory, writer: *std.Io.Writer, section: Section
     try writer.writeAll(&trailer);
 }
 
+// The words go to the payload through this many at a time: 32 KiB on the checkpoint worker's
+// stack.
+const url_bloom_words_per_copy: usize = 4096;
+
+/// The filter has no lock: a link insert sets bits with atomic ors while this runs. `put`
+/// reads its bytes twice, once for the CRC and once for the file, so handing it the live words
+/// let an insert land between the two reads and left a trailer that did not match the bytes;
+/// the restore then stopped at this section and both vector indexes behind it were scanned
+/// from the store. Each word is therefore loaded once into a private copy and the copy is
+/// what is hashed and written. A bit set after its word was copied is set again when the WAL
+/// tail is replayed, and a filter with extra bits is still a correct filter.
 fn write_url_bloom(bloom: *const zigstore.BloomFilter, payload: *SectionWriter) !void {
     assert(bloom.num_bits % 64 == 0);
     assert(bloom.bits.len * 64 == bloom.num_bits);
     try payload.put_u64(bloom.num_bits);
-    try payload.put(std.mem.sliceAsBytes(bloom.bits));
+
+    var copy: [url_bloom_words_per_copy]u64 = undefined;
+    const copies = try std.math.divCeil(usize, bloom.bits.len, url_bloom_words_per_copy);
+    var copied: usize = 0;
+    for (0..copies) |_| {
+        const words = bloom.bits[copied..][0..@min(copy.len, bloom.bits.len - copied)];
+        assert(words.len > 0);
+        for (words, copy[0..words.len]) |*word, *out| out.* = word.load(.monotonic);
+        try payload.put(std.mem.sliceAsBytes(copy[0..words.len]));
+        copied += words.len;
+    }
+    assert(copied == bloom.bits.len);
 }
 
 /// Restores every section the file carries, in order, and reports which indexes it filled.
@@ -324,7 +424,13 @@ pub fn restore(directory: *Directory) Restored {
             .{err},
         );
     };
+    drop_page_cache(file);
     assert(restored.count() <= section_order.len);
+    // A section restores only after the header matched this store, so the file on disk is a
+    // snapshot at the superblock's sequence holding at least these sections.
+    if (restored.count() > 0) {
+        directory.derived_snapshot_file.written = written_by_restore(directory, restored);
+    }
     log.info(
         "derived snapshot restored at seq {d}: facts={} url_bloom={} category_vectors={} " ++
             "link_vectors={} in {d} ms",
@@ -338,6 +444,18 @@ pub fn restore(directory: *Directory) Restored {
         },
     );
     return restored;
+}
+
+fn written_by_restore(directory: *Directory, restored: Restored) Written {
+    assert(restored.count() > 0);
+    assert(directory.derived_snapshot_file.written == null);
+    const binding = store_binding(directory);
+    return .{
+        .seq = directory.store.header.seq,
+        .links_by_id_count = binding.links_by_id_count,
+        .categories_by_id_count = binding.categories_by_id_count,
+        .sections = restored,
+    };
 }
 
 fn read_file(directory: *Directory, file: std.Io.File, restored: *Restored) !void {
@@ -533,6 +651,101 @@ test "section writer and reader agree on bytes and crc, and a flipped byte is ca
     try testing.expect(crc != damaged.crc.final());
 }
 
+fn resident_pages(file: std.Io.File, bytes: usize) !usize {
+    const page_bytes = std.heap.pageSize();
+    assert(bytes > 0);
+    assert(bytes % page_bytes == 0);
+    const mapped = try std.posix.mmap(
+        null,
+        bytes,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    );
+    defer std.posix.munmap(mapped);
+
+    var residency: [64]u8 = undefined;
+    const pages = @divExact(bytes, page_bytes);
+    assert(pages <= residency.len);
+    try std.posix.mincore(mapped.ptr, bytes, &residency);
+    var resident: usize = 0;
+    for (residency[0..pages]) |page| resident += page & 1;
+    return resident;
+}
+
+// Goal: after the advice none of a synced file's pages are left in the page cache, and the
+// file still reads back whole. Method: write sixteen pages, sync, count the resident pages
+// through mincore, advise, count again. A file system that keeps no page cache for the file
+// leaves nothing to measure, and one that cannot drop any page (tmpfs) has nothing to honour
+// the advice with, so the test is skipped on both; dropping only some pages still fails.
+test "drop_page_cache leaves no page of a synced file in the page cache" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const file = try temporary_directory.dir.createFile(testing.io, "pages", .{ .read = true });
+    defer file.close(testing.io);
+
+    const bytes = 16 * std.heap.pageSize();
+    const content = try testing.allocator.alloc(u8, bytes);
+    defer testing.allocator.free(content);
+
+    @memset(content, 0x5a);
+    try file.writePositionalAll(testing.io, content, 0);
+    try file.sync(testing.io);
+    const resident_before = try resident_pages(file, bytes);
+    if (resident_before == 0) return error.SkipZigTest;
+
+    drop_page_cache(file);
+    const resident_after = try resident_pages(file, bytes);
+    // A tmpfs accepts the advice and keeps every page, because its pages are the file.
+    if (resident_after == resident_before) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), resident_after);
+
+    @memset(content, 0);
+    try testing.expectEqual(bytes, try file.readPositionalAll(testing.io, content, 0));
+    try testing.expect(std.mem.allEqual(u8, content, 0x5a));
+}
+
+fn bloom_adder(bloom: *zigstore.BloomFilter, stop: *std.atomic.Value(bool)) void {
+    var key: [16]u8 = undefined;
+    var added: u64 = 0;
+    const adds_max: u64 = 1 << 40;
+    while (!stop.load(.acquire)) : (added += 1) {
+        assert(added < adds_max);
+        std.mem.writeInt(u64, key[0..8], added, .little);
+        std.mem.writeInt(u64, key[8..16], added *% 0x9e3779b97f4a7c15, .little);
+        bloom.add(&key);
+    }
+}
+
+// Goal: the bloom section's CRC matches the bytes written even while links are being inserted,
+// and the bytes read back as the section. Method: a thread adds keys to a filter sized as
+// production's while the section is written twenty times into a buffer; each time the CRC of
+// the bytes in the buffer must equal the one the section writer computed for its trailer.
+test "the url bloom section's crc matches its bytes while links are inserted" {
+    var bloom = try zigstore.BloomFilter.init(testing.allocator, 3_040_000 * 2);
+    defer bloom.deinit();
+    const out = try testing.allocator.alloc(u8, bloom.bits.len * 8 + 64);
+    defer testing.allocator.free(out);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const adder = try std.Thread.spawn(.{}, bloom_adder, .{ &bloom, &stop });
+    var mismatches: u32 = 0;
+    for (0..20) |_| {
+        var writer = std.Io.Writer.fixed(out);
+        var payload = SectionWriter.init(&writer);
+        try write_url_bloom(&bloom, &payload);
+        try testing.expectEqual(@as(usize, 8 + bloom.bits.len * 8), writer.end);
+        var check = std.hash.crc.Crc32.init();
+        check.update(out[0..writer.end]);
+        if (check.final() != payload.crc.final()) mismatches += 1;
+    }
+    stop.store(true, .release);
+    adder.join();
+    try testing.expectEqual(@as(u32, 0), mismatches);
+}
+
 // Goal: only a header from this binary, this store format and this checkpoint is accepted.
 // Method: start from a valid header and break one field at a time.
 test "check_header accepts the current header and rejects each foreign or stale field" {
@@ -605,7 +818,7 @@ test "derived snapshot from another store at the same sequence is not restored" 
         );
         try operations.load_facts_index(directory);
         _ = try directory.checkpoint();
-        try write(directory, 0);
+        _ = try write(directory, 0);
     }
     for ([_][]const u8{ "store.dat", "wal.bin", "snapshot.meta" }) |name| {
         temporary_directory.dir.deleteFile(testing.io, name) catch |err| switch (err) {

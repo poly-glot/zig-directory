@@ -600,6 +600,7 @@ test "hybrid search adds a vector-only match, and falls back to keywords for ano
         8,
         &buffer,
         null,
+        null,
     );
     try testing.expect(hybrid.vector_used);
     try testing.expectEqual(@as(usize, 2), hybrid.links.len);
@@ -611,6 +612,7 @@ test "hybrid search adds a vector-only match, and falls back to keywords for ano
         &axis_embedding(1),
         8,
         &buffer,
+        null,
         null,
     );
     try testing.expect(!fallback.vector_used);

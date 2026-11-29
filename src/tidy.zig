@@ -587,6 +587,7 @@ fn check_function_parameters(
     var buffer: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, function.proto_node).?;
     if (is_comparator(tree, proto)) return;
+    if (is_allocator_hook(tree, proto)) return;
     var counts = [_]u32{0} ** integer_type_names.len;
 
     var parameters = proto.iterate(tree);
@@ -648,6 +649,25 @@ fn is_comparator(tree: *const Ast, proto: Ast.full.FnProto) bool {
     if (!std.mem.eql(u8, a, b)) return false;
     if (count == 3) return !std.mem.eql(u8, types[0], a);
     return true;
+}
+
+/// `std.mem.Allocator.VTable` dictates an allocator hook's shape: a length and a return address,
+/// both `usize`, around the alignment. Only such a hook takes a `mem.Alignment` after an opaque
+/// context, so those two parameters identify it.
+fn is_allocator_hook(tree: *const Ast, proto: Ast.full.FnProto) bool {
+    var parameters = proto.iterate(tree);
+    const context = parameters.next() orelse return false;
+    const context_node = context.type_expr orelse return false;
+    if (!std.mem.eql(u8, tree.getNodeSource(context_node), "*anyopaque")) return false;
+
+    var count: u32 = 1;
+    while (parameters.next()) |parameter| : (count += 1) {
+        assert(count < 64);
+        const type_node = parameter.type_expr orelse continue;
+        if (std.mem.endsWith(u8, tree.getNodeSource(type_node), "mem.Alignment")) return true;
+    }
+    assert(count >= 1);
+    return false;
 }
 
 fn check_calls(file: SourceFile, tree: *const Ast, functions: *Functions, report: *Report) void {
@@ -1001,6 +1021,13 @@ const fixtures = [_]Fixture{
     \\fn less_than(context: void, left: u32, right: u32) bool {
     \\    _ = context;
     \\    return left < right;
+    \\}
+    \\
+    },
+    .{ .name = "allocator hook", .violations = 0, .text =
+    \\const std = @import("std");
+    \\fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) void {
+    \\    _ = .{ context, len, alignment, address };
     \\}
     \\
     },

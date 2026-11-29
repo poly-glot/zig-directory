@@ -1,6 +1,8 @@
 //! Link appliers. The primary record, the category, URL-hash and submitter secondaries, the
 //! token postings, the ancestor counts and the status counters move together under one change
-//! set, so a crash between two of them is repaired by replaying the whole record.
+//! set, so a crash between two of them is repaired by replaying the whole record. No link
+//! applier touches `Directory.subtree_cache`: it holds category descendants only, which a link
+//! write cannot change (see the test in `subtree.zig`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -94,7 +96,6 @@ pub fn apply_link_inserted(db: *Directory, effect: *const changeset.LinkInsertEf
 
     db.url_bloom.add(effect.link.url.slice());
     increment_link_status(db, effect.link.status);
-    db.subtree_cache.invalidate_all();
 }
 
 pub fn apply_link_vectors_put(db: *Directory, effect: *const changeset.LinkVectorsPutEffect) !void {
@@ -178,8 +179,6 @@ pub fn apply_link_deleted(db: *Directory, effect: *const changeset.LinkDeleteEff
     );
 
     decrement_link_status(db, effect.link.status);
-
-    db.subtree_cache.invalidate_all();
 }
 
 pub fn apply_link_text_updated(
@@ -218,8 +217,6 @@ pub fn apply_link_text_updated(
             .added = schema.SubtreeStatusCounts.of_link(effect.new_link.status),
         });
     }
-
-    db.subtree_cache.invalidate_all();
 }
 
 pub fn apply_link_recategorized(db: *Directory, effect: *const changeset.LinkRecatEffect) !void {
@@ -262,8 +259,6 @@ pub fn apply_link_recategorized(db: *Directory, effect: *const changeset.LinkRec
         true,
         schema.SubtreeStatusCounts.of_link(effect.link.status),
     );
-
-    db.subtree_cache.invalidate_all();
 }
 
 // Commit one link insert and read back every index it touches plus both ancestors' counts.

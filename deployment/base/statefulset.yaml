@@ -88,7 +88,10 @@ spec:
             failureThreshold: 3
           resources:
             requests:
-              memory: "3Gi"
+              # Equal to the limit: the node this pod shares runs at 95% memory,
+              # and a pod using more than it requested is first in line when the
+              # kubelet evicts. An eviction is a full restart of the only replica.
+              memory: "5Gi"
               cpu: "250m"
             limits:
               # Raised from the combined image's 1000m now that the CPU-heavy

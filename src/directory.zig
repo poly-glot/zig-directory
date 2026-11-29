@@ -210,6 +210,9 @@ pub const Directory = struct {
     facts: facts_index.FactsIndex,
     facts_loader: ?std.Thread,
     derived_restored: @import("derived_snapshot.zig").Restored,
+    // What this process knows of `derived.snap` on disk. Written by `recover`, then only by
+    // the checkpointer, then by `shutdown` once that worker has stopped, so it needs no lock.
+    derived_snapshot_file: @import("derived_snapshot.zig").OnDisk,
     checkpoint_last_s: i64,
 
     next_category_id: std.atomic.Value(u64),
@@ -536,6 +539,7 @@ pub const Directory = struct {
             .facts = .{},
             .facts_loader = null,
             .derived_restored = .{},
+            .derived_snapshot_file = .{},
             .checkpoint_last_s = 0,
             .next_category_id = std.atomic.Value(u64).init(store.counter("next_category_id").*),
             .next_link_id = std.atomic.Value(u64).init(store.counter("next_link_id").*),
@@ -740,18 +744,20 @@ pub const Directory = struct {
                 break :blk null;
             };
         }
-        if (restored.facts) {
-            self.facts.ready.store(true, .release);
-        } else {
-            self.facts_loader = std.Thread.spawn(
+        // The thread runs for a restored index too: it builds the views off the request path.
+        if (restored.facts) self.facts.ready.store(true, .release);
+        self.facts_loader = std.Thread.spawn(
+            .{},
+            load_facts_in_background,
+            .{self},
+        ) catch blk: {
+            log.warn(
+                "facts loader failed to start — an index that was not restored stays unready, " ++
+                    "and the first search builds the views",
                 .{},
-                load_facts_in_background,
-                .{self},
-            ) catch blk: {
-                log.warn("facts loader failed to start — query_links answers not ready", .{});
-                break :blk null;
-            };
-        }
+            );
+            break :blk null;
+        };
     }
 
     // WAL replay and the first spawn both need the trees to themselves: no worker may be
@@ -767,7 +773,25 @@ pub const Directory = struct {
     }
 
     fn load_facts_in_background(self: *Directory) void {
+        if (self.derived_restored.facts) assert(self.facts.ready.load(.acquire));
+        if (!self.derived_restored.facts) self.load_facts();
+        if (!self.facts.ready.load(.acquire)) return;
+        if (self.facts.loader_stop.load(.acquire)) return;
+
+        const started = std.Io.Clock.awake.now(self.io);
+        self.facts.warm(self.io, self.allocator) catch |err| {
+            log.warn("facts views not built at boot: {} — the first search builds them", .{err});
+            return;
+        };
+        log.info(
+            "facts views and adjacency built in {d} ms",
+            .{started.untilNow(self.io, .awake).toMilliseconds()},
+        );
+    }
+
+    fn load_facts(self: *Directory) void {
         assert(!self.facts.ready.load(.acquire));
+        assert(!self.derived_restored.facts);
         const started = std.Io.Clock.awake.now(self.io);
         @import("operations/operations.zig").load_facts_index(self) catch |err| {
             log.warn("facts index load stopped: {} — query_links answers not ready", .{err});
@@ -861,23 +885,64 @@ pub const Directory = struct {
     }
 
     // Every tick eases dirty-page pressure, as zigstore's own checkpointer did; the checkpoint
-    // itself runs on `snapshot_interval_s` and the derived snapshot follows it at once.
+    // itself runs on `snapshot_interval_s` and the derived snapshot follows it at once. The one
+    // checkpoint that does not wait for the interval is the snapshot a boot owes.
     fn checkpoint_tick(context: *anyopaque) anyerror!void {
         const self = as_directory(context);
         try self.store.relieveDirtyPressure();
         const now = self.now_seconds();
         const interval: i64 = self.config.server.snapshot_interval_s;
         assert(interval >= 0);
-        if (now - self.checkpoint_last_s < interval) return;
+        if (now - self.checkpoint_last_s < interval) {
+            if (!self.derived_snapshot_due()) return;
+        }
         const seq = try self.checkpoint();
         self.checkpoint_last_s = now;
         assert(self.store.header.seq == seq);
-        @import("derived_snapshot.zig").write(self, seq) catch |err| {
-            log.warn(
-                "derived snapshot not written: {} — the next boot scans the store",
-                .{err},
-            );
+        if (self.derived_snapshot_due()) self.derived_snapshot_file.owed = false;
+        self.write_derived_snapshot(seq);
+    }
+
+    // Recovery checkpoints after it replays a WAL tail, which leaves the snapshot on disk one
+    // sequence behind the store: until the next snapshot, a second crash boots by scanning the
+    // store for every index, fifteen minutes with search empty on production, and the interval
+    // is an hour. So a boot that could not restore every index at its sequence owes one
+    // snapshot, due once every index is ready and attempted once; if a loader stops short, the
+    // interval's snapshot carries what is ready, as before. This is a condition of the boot,
+    // not a reaction to a request: the checkpointer still looks at it only on its own tick.
+    fn derived_snapshot_due(self: *Directory) bool {
+        if (!self.derived_snapshot_file.owed) return false;
+        assert(self.recovered);
+        if (!self.facts.ready.load(.acquire)) return false;
+        if (!self.url_bloom_ready.load(.acquire)) return false;
+        if (!self.category_vector_index.ready.load(.acquire)) return false;
+        return self.link_vector_index.ready.load(.acquire);
+    }
+
+    fn derived_snapshot_owed_after_recovery(self: *Directory) bool {
+        assert(self.recovered);
+        const written = self.derived_snapshot_file.written orelse return true;
+        assert(written.seq <= self.store.header.seq);
+        return !written.complete_at(self.store.header.seq);
+    }
+
+    // The snapshot follows a checkpoint only when it would differ from the file on disk: an
+    // idle store checkpoints at the same sequence every interval, and writing the same file
+    // again costs the page cache what the store's own pages need (`derived_snapshot.unchanged`).
+    fn write_derived_snapshot(self: *Directory, seq: u64) void {
+        const snapshot = @import("derived_snapshot.zig");
+        assert(self.recovered);
+        assert(self.store.header.seq == seq);
+        if (snapshot.unchanged(self.derived_snapshot_file.written, snapshot.pending(self, seq))) {
+            log.info("derived snapshot skipped at seq {d}: unchanged since it was written", .{seq});
+            return;
+        }
+        const written = snapshot.write(self, seq) catch |err| {
+            log.warn("derived snapshot not written: {} — the next boot scans the store", .{err});
+            return;
         };
+        assert(written.seq == seq);
+        self.derived_snapshot_file.written = written;
     }
 
     fn flush_tick(context: *anyopaque) anyerror!void {
@@ -1020,12 +1085,7 @@ pub const Directory = struct {
 
         if (persist) {
             if (self.checkpoint()) |seq| {
-                @import("derived_snapshot.zig").write(self, seq) catch |err| {
-                    log.warn(
-                        "derived snapshot not written on shutdown: {} — the next boot scans",
-                        .{err},
-                    );
-                };
+                self.write_derived_snapshot(seq);
             } else |err| {
                 log.err(
                     "checkpoint on shutdown failed: {} — recovery will replay on next boot",
@@ -1076,6 +1136,7 @@ pub const Directory = struct {
         });
         assert(self.derived_counts_checkpointed());
         self.recovered = true;
+        self.derived_snapshot_file.owed = self.derived_snapshot_owed_after_recovery();
 
         log.info("recover: complete; ready to listen", .{});
     }
@@ -1461,6 +1522,160 @@ test "derived snapshot: restored on reopen and caught up by the WAL tail after a
         try std.testing.expect(!directory.facts.links.contains(links[0]));
         try std.testing.expect(directory.facts.links.contains(links[1]));
         try std.testing.expect(directory.url_bloom.mayContain("http://three.tripod.com/"));
+    }
+}
+
+fn snapshot_file_exists(temporary_directory: *std.testing.TmpDir) bool {
+    temporary_directory.dir.access(std.testing.io, derived_snapshot.file_name, .{}) catch {
+        return false;
+    };
+    return true;
+}
+
+// Goal: a checkpoint that changed nothing does not write the snapshot again, whether the file
+// on disk was written by this process or restored by it, and a change of sequence or of the
+// ready sections does. Method: the file is deleted before every attempt, so its presence
+// afterwards says a write ran. First boot: only the facts index is ready, write, skip; the
+// other indexes become ready, write, skip; a link is added, write. Second boot restores that
+// file and skips, at the timer's checkpoint and at the clean shutdown that ends the block.
+test "derived snapshot: skipped while the sequence and the ready sections are unchanged" {
+    const allocator = std.testing.allocator;
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const ops = @import("operations/operations.zig");
+
+    var links: [2]u64 = undefined;
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expectEqual(null, directory.derived_snapshot_file.written);
+        const arts = try seed_two_links(directory, &links);
+        try ops.load_facts_index(directory);
+
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(snapshot_file_exists(&temporary_directory));
+        try std.testing.expect(!directory.derived_snapshot_file.written.?.sections.url_bloom);
+        try temporary_directory.dir.deleteFile(std.testing.io, derived_snapshot.file_name);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+
+        try ops.load_vector_index(directory);
+        try ops.load_category_vector_index(directory);
+        try ops.seed_url_bloom(directory, .full_speed);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(snapshot_file_exists(&temporary_directory));
+        try std.testing.expect(directory.derived_snapshot_file.written.?.sections.url_bloom);
+        try temporary_directory.dir.deleteFile(std.testing.io, derived_snapshot.file_name);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+
+        _ = try link_operations.create_link(
+            directory,
+            arts,
+            .{ .url = "http://three.tripod.com/", .title = "Three", .description = "" },
+        );
+    }
+    try std.testing.expect(snapshot_file_exists(&temporary_directory));
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expect(directory.derived_restored.link_vectors);
+        const restored = directory.derived_snapshot_file.written.?;
+        try std.testing.expect(restored.complete_at(directory.store.header.seq));
+        directory.start_background_threads();
+
+        try temporary_directory.dir.deleteFile(std.testing.io, derived_snapshot.file_name);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+    }
+    try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+}
+
+// Goal: a boot that replayed a WAL tail writes its snapshot on the first checkpoint tick after
+// the indexes are ready, not an interval later, so a second crash restores instead of scanning;
+// a boot that restored everything owes nothing. Method: three boots with the interval an hour
+// away. Write two links and crash. Recover, tick with no index ready (no file), load the
+// indexes, tick (file at the store's sequence), crash. Recover: every index restores and
+// nothing is owed.
+test "derived snapshot: a recovery that replayed entries is followed by a prompt snapshot" {
+    const allocator = std.testing.allocator;
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+
+    var links: [2]u64 = undefined;
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_crash_test_instance();
+        try directory.recover();
+        _ = try seed_two_links(directory, &links);
+    }
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_crash_test_instance();
+        try directory.recover();
+        try std.testing.expect(directory.derived_snapshot_file.owed);
+        directory.checkpoint_last_s = directory.now_seconds();
+
+        try Directory.checkpoint_tick(directory);
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+        try std.testing.expect(directory.derived_snapshot_file.owed);
+
+        try load_every_index(directory);
+        try Directory.checkpoint_tick(directory);
+        try std.testing.expect(snapshot_file_exists(&temporary_directory));
+        try std.testing.expect(!directory.derived_snapshot_file.owed);
+        const written = directory.derived_snapshot_file.written.?;
+        try std.testing.expect(written.complete_at(directory.store.header.seq));
+    }
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expect(directory.derived_restored.facts);
+        try std.testing.expect(directory.derived_restored.link_vectors);
+        try std.testing.expect(!directory.derived_snapshot_file.owed);
+        try std.testing.expectEqual(@as(usize, 2), directory.facts.link_count(directory.io));
+    }
+}
+
+// Goal: the boot builds the facts views and the adjacency on its loader thread, for an index
+// loaded by scanning and for a restored one, so no request finds them missing. Method: start
+// the background threads on a fresh store and on its restored reopen, wait for the facts
+// thread alone, and read the index's own flags.
+test "the facts loader thread builds the views for a loaded and for a restored index" {
+    const allocator = std.testing.allocator;
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+
+    var links: [2]u64 = undefined;
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        _ = try seed_two_links(directory, &links);
+        try std.testing.expect(directory.facts.views_stale);
+        directory.start_background_threads();
+        directory.facts_loader.?.join();
+        directory.facts_loader = null;
+        try std.testing.expect(directory.facts.ready.load(.acquire));
+        try std.testing.expect(!directory.facts.views_stale);
+        try std.testing.expect(directory.facts.adjacency_built);
+    }
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expect(directory.derived_restored.facts);
+        try std.testing.expect(directory.facts.views_stale);
+        try std.testing.expect(!directory.facts.adjacency_built);
+        directory.start_background_threads();
+        directory.facts_loader.?.join();
+        directory.facts_loader = null;
+        try std.testing.expect(!directory.facts.views_stale);
+        try std.testing.expect(directory.facts.adjacency_built);
+        try std.testing.expectEqual(@as(usize, 2), directory.facts.link_count(directory.io));
     }
 }
 
