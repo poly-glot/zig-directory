@@ -1,95 +1,17 @@
 import { page } from "fresh";
 import { define } from "../utils.ts";
-import {
-  type Category,
-  type DbStats,
-  getClient,
-  type Link,
-} from "../lib/dmoz-client.ts";
-import { loadEntryCategories } from "../lib/entry-categories.ts";
+import { type HomeData, homePage } from "../lib/home-data.ts";
 import HomeHero from "../components/home/HomeHero/HomeHero.tsx";
 import HomeCategoriesSection from "../components/home/HomeCategoriesSection/HomeCategoriesSection.tsx";
-import HomeRecentSection, {
-  type LinkWithCategory,
-} from "../components/home/HomeRecentSection/HomeRecentSection.tsx";
+import HomeRecentSection from "../components/home/HomeRecentSection/HomeRecentSection.tsx";
 import HomeStatsSection from "../components/home/HomeStatsSection/HomeStatsSection.tsx";
 import HomeContributeSection from "../components/home/HomeContributeSection/HomeContributeSection.tsx";
 
-interface Data {
-  categories: Category[];
-  featuredLinks: LinkWithCategory[];
-  dbStats: DbStats | null;
-  error?: string;
-}
-
-async function annotateLinks(
-  client: ReturnType<typeof getClient>,
-  links: Link[],
-): Promise<LinkWithCategory[]> {
-  // One batched fetch instead of one getCategory per unique categoryId.
-  const uniqueIds = [...new Set(links.map((l) => l.categoryId))]
-    .filter((id) => id > 0);
-  const cache = new Map<number, { name: string; linkCountSubtree: number }>();
-  if (uniqueIds.length > 0) {
-    try {
-      const cats = await client.getCategoriesByIds(uniqueIds);
-      for (const c of cats) {
-        cache.set(c.id, {
-          name: c.name,
-          linkCountSubtree: c.linkCountSubtreeApproved,
-        });
-      }
-    } catch (e) {
-      console.error("annotateLinks: getCategoriesByIds failed:", e);
-    }
-  }
-  return links.map((link) => {
-    const entry = cache.get(link.categoryId) ??
-      { name: "", linkCountSubtree: 0 };
-    return {
-      ...link,
-      categoryName: entry.name,
-      categoryLinkCountSubtree: entry.linkCountSubtree,
-    };
-  });
-}
-
-async function loadStatsSafe(
-  client: ReturnType<typeof getClient>,
-): Promise<DbStats | null> {
-  // Stats failure is non-fatal — the dark section is hidden when null,
-  // hero stat row falls back to em-dashes.
-  try {
-    return await client.stats();
-  } catch (e) {
-    console.error("Failed to load db stats:", e);
-    return null;
-  }
-}
-
-async function loadHomepage(): Promise<Data> {
-  const client = getClient();
-  const { categories } = await loadEntryCategories(client);
-  // HomeRecentSection renders the first 6. Pulling 24 was over-fetch.
-  const { links: allLinks } = await client.listAllLinks({ limit: 6 });
-  const featuredLinks = await annotateLinks(client, allLinks);
-  const dbStats = await loadStatsSafe(client);
-  return { categories, featuredLinks, dbStats };
-}
-
-export const handler = define.handlers<Data>({
+export const handler = define.handlers<HomeData>({
   async GET() {
-    try {
-      return page(await loadHomepage());
-    } catch (e) {
-      console.error("Failed to load homepage data:", e);
-      return page({
-        categories: [],
-        featuredLinks: [],
-        dbStats: null,
-        error: "Directory service unavailable",
-      });
-    }
+    const { data, init } = await homePage();
+
+    return page(data, init);
   },
 });
 

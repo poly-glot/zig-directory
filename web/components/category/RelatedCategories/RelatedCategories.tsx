@@ -1,13 +1,7 @@
+import type { RelatedCategory } from "../../../routes/category/_lib/types.ts";
 import SectionHead from "../../common/SectionHead/SectionHead.tsx";
 import CategoryRow from "../../common/CategoryRow/CategoryRow.tsx";
 import { pad2 } from "../../../lib/format.ts";
-
-export interface RelatedCategory {
-  id: number;
-  label: string;
-  href: string;
-  linkCountSubtree: number;
-}
 
 interface Props {
   items: RelatedCategory[];

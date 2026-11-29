@@ -31,3 +31,32 @@ Four root pieces run around every route. Their reasons live here, not in the cod
 - NEVER: **Add `style=` or an inline `<script>` to a page.** Both are blocked in production by that policy.
 - DO: **List calls default to approved links.** The `list*` methods of `DmozClient` send `approved` unless the caller passes `status`, and admin, backfill and dashboard callers opt out with `"any"` or an explicit status. A new public list call is therefore safe by default.
 - DO: **Keep `PublicApp` as the app class.** Fresh decodes route params with `decodeURI` before any middleware runs, so `/category/%FF` throws a `URIError` out of `handler()`. `PublicApp` turns that into a 400 with the security headers. Reject a bad id or cursor with a 400 and its reason; never clamp or coerce it (`parseEntityId`, `pageSize` and `afterCursor` return `undefined` for that).
+
+## Page data cache (`web/lib/data-cache.ts`)
+
+dmozdb answers about 10 requests a second on the full store, and a home page costs 5 backend calls, a category page 3 to 6 and a search 2 to 3 plus an embedding. `DataCache.cached(key, { ttlMs, staleMs }, loader)` holds the answers in the web process: one load per key however many callers wait, fresh for `ttlMs`, then the stale value at once while one refresh runs, and the stale value for as long as refreshes fail, up to `staleMs` after it was loaded. A failed refresh is retried after another `ttlMs`, not on every request. A failed load is never stored. Each instance has a named entry limit and evicts the least recently used.
+
+| Cache | Lives in | Key | ttl | stale | entries |
+| --- | --- | --- | --- | --- | --- |
+| Home bundle | `lib/home-data.ts` | one | 60 s | 1 h | 1 |
+| Category listing | `routes/category/_lib/categoryPage.ts` | path, page | 60 s | 1 h | 500 |
+| Related categories | same | category id | 30 min | 6 h | 5,000 |
+| Search results | `routes/search/_lib/searchPage.ts` | query, `plain`, `literal`, `after` | 2 min | 30 min | 300 |
+| Query embeddings | `lib/embedder.ts` | ranked query text | none | none | 1,000 |
+
+- DO: **Cache only what every visitor sees alike.** These loaders use the list calls that default to approved links and never read `ctx.state`. The header, the footer, the link page (it has a per-viewer visibility check), admin, dashboard, submit and `/api` are not cached.
+- NEVER: **Put `state.user`, a role or a non-approved link behind `cached`.** The value is handed to the next visitor as it is.
+- DO: **Key by what changes the backend answer, and shape the rest per request.** `sort` and `tag` on a category page and `sort`, `cat` and `year` on a search reorder or filter rows already held, so they are applied after the cache and cannot multiply its keys. Every page past the offset cap shares one key.
+- DO: **Throw for an outcome that must not be stored.** An unknown category, a "too broad" search, a query the page refuses, and neighbours or link facts that are still loading all throw out of the loader; returning an empty value would pin it for a whole ttl.
+- DO: **Accept the trade-off knowingly.** An approved, edited or removed link can take up to the ttl to show, per pod, and up to `staleMs` while the backend is failing. Nothing invalidates an entry early.
+- The loaders live in `_lib/*.ts` and `lib/*.ts`, not in the route files, because a route file imports CSS modules and `deno test` cannot load those. For the same reason these modules take shared types from `lib/types.ts` and `routes/category/_lib/types.ts`, never from a component file.
+
+## Status codes and crawlers
+
+- DO: **Answer 503 with `Retry-After: 30` and `Cache-Control: no-store` when the backend fails and nothing stale can be served** (`UNAVAILABLE` in `lib/page-status.ts`), on home, category, search and the link page. A 200 error page teaches a crawler that the error text is the content.
+- DO: **Answer 404 for a category the backend does not have.** On the category page that is the backend's `NotFound` or `Invalid` status: a path it cannot parse names no category either. Every other failure is a 503, never "Category not found".
+- A "too broad" search and a query the page cannot understand stay 200: the visitor fixes those, a retry does not.
+- `routes/_error.tsx` renders a thrown error inside the site shell with the status of an `HttpError`, or 500. Throw `HttpError(503)` for a backend failure a route cannot render around.
+- `static/robots.txt` keeps crawlers out of `/search`, `/api/`, the signed-in areas and every URL with a query string. A crawler was requesting about 90 `/search?q=in:<path>` pages a minute.
+- DO: **Set `ctx.state.robots = NOINDEX_FOLLOW`** on search pages and on any category URL with a query string, and put `rel="nofollow"` on links that only re-sort, filter, page or search (tag chips, pagination, search chips and suggestions).
+- `warmSearchModels()` in `main.ts` loads the embedder and the query vocabulary at start, so the first search on a new pod does not pay for the model load. It logs a failure and carries on.

@@ -1,19 +1,12 @@
-import type { Link } from "../../../lib/dmoz-client.ts";
+import type { LinkWithCategory } from "../../../lib/types.ts";
 import SectionHead from "../../common/SectionHead/SectionHead.tsx";
 import LinkCard from "../../common/LinkCard/LinkCard.tsx";
 import { formatLongDate, listingsLede } from "../../../lib/format.ts";
-import CategoryToolbar, {
-  type Sort,
-  type TagChip,
-} from "../CategoryToolbar/CategoryToolbar.tsx";
+import type { Sort, TagChip } from "../../../routes/category/_lib/types.ts";
+import CategoryToolbar from "../CategoryToolbar/CategoryToolbar.tsx";
 import Pagination from "../Pagination/Pagination.tsx";
 
 const PAGE_SIZE = 50;
-
-export interface LinkWithCategory extends Link {
-  categoryName: string;
-  categoryLinkCountSubtree: number;
-}
 
 interface Props {
   pageLinks: LinkWithCategory[];
@@ -48,7 +41,7 @@ function EmptyTagFilter({ clearTagHref }: { clearTagHref: string }) {
   return (
     <div class="banner mt-32">
       No links match the active tag filter.{" "}
-      <a href={clearTagHref} class="under">Clear filter</a>.
+      <a href={clearTagHref} class="under" rel="nofollow">Clear filter</a>.
     </div>
   );
 }

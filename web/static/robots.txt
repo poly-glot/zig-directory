@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Disallow: /search
+Disallow: /api/
+Disallow: /admin
+Disallow: /auth
+Disallow: /dashboard
+Disallow: /submit
+Disallow: /mcp
+Disallow: /*?
+Crawl-delay: 5
