@@ -427,7 +427,7 @@ export interface IndexHealthEntry {
   name: string;
   primaryCount: number;
   secondaryCount: number;
-  coverageBp: number;
+  driftBp: number;
 }
 
 export type MaintenancePhase = "idle" | "pending" | "running";
@@ -1840,8 +1840,8 @@ function parseIndexHealth(payload: Uint8Array): IndexHealthSnapshot {
     r.skip(nameLen);
     const primaryCount = Number(r.u64());
     const secondaryCount = Number(r.u64());
-    const coverageBp = r.u32();
-    indices.push({ name, primaryCount, secondaryCount, coverageBp });
+    const driftBp = r.u32();
+    indices.push({ name, primaryCount, secondaryCount, driftBp });
   }
 
   const tailBytes = payload.length - r.offset;

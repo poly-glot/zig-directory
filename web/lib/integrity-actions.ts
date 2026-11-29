@@ -17,6 +17,15 @@ export const MAINTENANCE_COST =
   "writes and category pages until it ends. Run it in a quiet period. " +
   "Asking again while one is waiting or running does not start another.";
 
+const FULL_DRIFT_BP = 10000;
+
+export function driftLabel(driftBp: number): string {
+  if (driftBp === 0) return "clean";
+  if (driftBp > FULL_DRIFT_BP) return "over 100%";
+
+  return (driftBp / 100).toFixed(2) + "%";
+}
+
 const FOLLOW_HINT = "Reload this page to follow it.";
 
 export interface ActionOutcome {

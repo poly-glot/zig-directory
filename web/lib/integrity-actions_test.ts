@@ -5,6 +5,7 @@ import { getClient, type MaintenancePhase } from "./dmoz-client.ts";
 import {
   applyIntegrityAction,
   CONFIRM_FIELD,
+  driftLabel,
   maintenanceLines,
   rebuildPhrase,
   RUN_VERIFIER_PHRASE,
@@ -55,6 +56,13 @@ function formWith(fields: Record<string, string>): FormData {
 
   return form;
 }
+
+Deno.test("drift reads clean at zero and as a percentage above it", () => {
+  assertEquals(driftLabel(0), "clean");
+  assertEquals(driftLabel(196), "1.96%");
+  assertEquals(driftLabel(10000), "100.00%");
+  assertEquals(driftLabel(4294967295), "over 100%");
+});
 
 Deno.test({
   sanitizeResources: false,

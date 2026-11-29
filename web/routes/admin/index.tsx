@@ -38,7 +38,7 @@ const QUICK_LINKS: { href: string; title: string; desc: string }[] = [
   {
     href: "/admin/integrity",
     title: "Integrity",
-    desc: "Inspect index coverage and run the verifier.",
+    desc: "Inspect index drift and run the verifier.",
   },
 ];
 
