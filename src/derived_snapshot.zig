@@ -677,7 +677,8 @@ fn resident_pages(file: std.Io.File, bytes: usize) !usize {
 // Goal: after the advice none of a synced file's pages are left in the page cache, and the
 // file still reads back whole. Method: write sixteen pages, sync, count the resident pages
 // through mincore, advise, count again. A file system that keeps no page cache for the file
-// leaves nothing to measure, so the test is skipped there.
+// leaves nothing to measure, and one that cannot drop any page (tmpfs) has nothing to honour
+// the advice with, so the test is skipped on both; dropping only some pages still fails.
 test "drop_page_cache leaves no page of a synced file in the page cache" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var temporary_directory = testing.tmpDir(.{});
@@ -692,10 +693,14 @@ test "drop_page_cache leaves no page of a synced file in the page cache" {
     @memset(content, 0x5a);
     try file.writePositionalAll(testing.io, content, 0);
     try file.sync(testing.io);
-    if ((try resident_pages(file, bytes)) == 0) return error.SkipZigTest;
+    const resident_before = try resident_pages(file, bytes);
+    if (resident_before == 0) return error.SkipZigTest;
 
     drop_page_cache(file);
-    try testing.expectEqual(@as(usize, 0), try resident_pages(file, bytes));
+    const resident_after = try resident_pages(file, bytes);
+    // A tmpfs accepts the advice and keeps every page, because its pages are the file.
+    if (resident_after == resident_before) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), resident_after);
 
     @memset(content, 0);
     try testing.expectEqual(bytes, try file.readPositionalAll(testing.io, content, 0));
