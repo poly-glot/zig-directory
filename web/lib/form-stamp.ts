@@ -69,17 +69,20 @@ async function isSigned(
   }
 }
 
-export async function isHumanPaced(
+export type FormPace = "human" | "quick" | "expired";
+
+export async function formPace(
   stamp: string,
   now: number = Date.now(),
-): Promise<boolean> {
+): Promise<FormPace> {
   const key = await stampKey();
-  if (!key) return true;
+  if (!key) return "human";
 
   const [renderedAt = "", signature = ""] = stamp.split(".");
-  if (!(await isSigned(key, renderedAt, signature))) return false;
+  if (!(await isSigned(key, renderedAt, signature))) return "expired";
 
   const age = now - Number(renderedAt);
+  if (age > FORM_STAMP_AGE_MAX_MS) return "expired";
 
-  return age >= FORM_FILL_MIN_MS && age <= FORM_STAMP_AGE_MAX_MS;
+  return age < FORM_FILL_MIN_MS ? "quick" : "human";
 }

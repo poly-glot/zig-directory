@@ -1,5 +1,5 @@
 import { createUser, updateUser } from "../../../lib/kv-users.ts";
-import { isHumanPaced } from "../../../lib/form-stamp.ts";
+import { formPace } from "../../../lib/form-stamp.ts";
 import {
   clientAddress,
   consumeAttempt,
@@ -25,11 +25,21 @@ export type SignUpOutcome = Response | FormAnswer;
 export const DECOY_FIELD = "referral";
 export const STAMP_FIELD = "rendered";
 
-function signedUp(sessionCookie?: string): Response {
-  const headers = new Headers({ Location: "/" });
-  if (sessionCookie) headers.set("Set-Cookie", sessionCookie);
+const NOT_CREATED = "We could not create the account. Please try again.";
+const PACE_MESSAGE = {
+  quick: "That was too quick. Please submit the form again.",
+  expired: "The form expired. Please submit it again.",
+};
 
-  return new Response(null, { status: 303, headers });
+function signedUp(sessionCookie: string): Response {
+  return new Response(null, {
+    status: 303,
+    headers: { Location: "/", "Set-Cookie": sessionCookie },
+  });
+}
+
+function refused(message: string, values: Values): FormAnswer {
+  return { errors: { general: message }, values, init: { status: 400 } };
 }
 
 function validate(
@@ -82,18 +92,12 @@ export async function signUp(
   req: Request,
   info: Deno.ServeHandlerInfo,
 ): Promise<SignUpOutcome> {
-  if (form.get(DECOY_FIELD)?.toString()) return signedUp();
-
   const { errors, values } = validate(form);
+  if (form.get(DECOY_FIELD)?.toString()) return refused(NOT_CREATED, values);
   if (Object.keys(errors).length > 0) return { errors, values };
 
-  if (!(await isHumanPaced(form.get(STAMP_FIELD)?.toString() ?? ""))) {
-    return {
-      errors: { general: "That was too quick. Please submit the form again." },
-      values,
-      init: { status: 400 },
-    };
-  }
+  const pace = await formPace(form.get(STAMP_FIELD)?.toString() ?? "");
+  if (pace !== "human") return refused(PACE_MESSAGE[pace], values);
 
   const verdict = await consumeAttempt("register", {
     address: clientAddress(req, info),

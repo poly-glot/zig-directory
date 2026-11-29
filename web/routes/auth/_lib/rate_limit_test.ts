@@ -12,7 +12,7 @@ import {
 import { handler as apiAuth } from "../../api/auth.ts";
 import { handler as token } from "../oauth/token.ts";
 import { handler as clientRegistration } from "../oauth/register.ts";
-import { DECOY_FIELD, signUp, STAMP_FIELD } from "./signUp.ts";
+import { DECOY_FIELD, type FormAnswer, signUp, STAMP_FIELD } from "./signUp.ts";
 import { callHandler, contextFor } from "./test_context.ts";
 
 Deno.env.set("KV_PATH", ":memory:");
@@ -240,10 +240,12 @@ Deno.test({
 });
 
 const SIGNING_SECRET = "MCP_JWT_PRIVATE_KEY_PEM";
+const TOO_QUICK = "That was too quick. Please submit the form again.";
+const EXPIRED = "The form expired. Please submit it again.";
 
-async function signUpWith(
+async function signUpOutcome(
   fields: Record<string, string>,
-): Promise<Response | number | undefined> {
+): Promise<Response | FormAnswer> {
   const form = new FormData();
   const filled = {
     email: "new@example.com",
@@ -259,24 +261,41 @@ async function signUpWith(
     null,
     NAT_GATEWAY,
   );
-  const outcome = await signUp(form, ctx.req, ctx.info);
+
+  return await signUp(form, ctx.req, ctx.info);
+}
+
+async function signUpWith(
+  fields: Record<string, string>,
+): Promise<Response | number | undefined> {
+  const outcome = await signUpOutcome(fields);
 
   return outcome instanceof Response ? outcome : outcome.init?.status;
 }
 
+async function generalError(
+  fields: Record<string, string>,
+): Promise<string | undefined> {
+  const outcome = await signUpOutcome(fields);
+
+  return outcome instanceof Response ? undefined : outcome.errors.general;
+}
+
 Deno.test({
   ...kvTest,
-  name: "a filled decoy field looks like a sign-up and creates nothing",
+  name: "a filled decoy field gets the form back and creates nothing",
   async fn() {
-    const outcome = await signUpWith({
+    const fields = {
       email: "bot@example.com",
       username: "bot",
       [DECOY_FIELD]: "https://spam.example",
-    }) as Response;
+    };
 
-    assertEquals(outcome.status, 303);
-    assertEquals(outcome.headers.get("location"), "/");
-    assertEquals(outcome.headers.get("set-cookie"), null);
+    assertEquals(await signUpWith(fields), 400);
+    assertEquals(
+      await generalError(fields),
+      "We could not create the account. Please try again.",
+    );
     assertEquals(await getUserByEmail("bot@example.com"), null);
   },
 });
@@ -292,6 +311,9 @@ Deno.test({
 
       assertEquals(await signUpWith({ [STAMP_FIELD]: fresh }), 400);
       assertEquals(await signUpWith({}), 400);
+      assertEquals(await generalError({ [STAMP_FIELD]: fresh }), TOO_QUICK);
+      assertEquals(await generalError({}), EXPIRED);
+      assertEquals(await generalError({ [STAMP_FIELD]: "1.forged" }), EXPIRED);
       assertEquals(await getUserByEmail("new@example.com"), null);
 
       const created = await signUpWith({ [STAMP_FIELD]: filled }) as Response;
