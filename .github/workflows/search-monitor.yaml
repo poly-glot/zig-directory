@@ -1,6 +1,6 @@
 name: "Search monitor"
 
-# Runs the fixed probe against production twice an hour: the reviewed search
+# Runs the fixed probe against production every ten minutes: the reviewed search
 # queries, the home page, one category page and /healthz/backend. A run fails
 # when a response is not 2xx, a request takes over 10 s, or a path's p95 is
 # over its budget. A failing run opens the issue "Search monitor failing", or
@@ -9,8 +9,13 @@ name: "Search monitor"
 # monitor must never be able to send an expensive query.
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
+    inputs:
+      drill:
+        default: false
+        description: "Fail on purpose (home page budget of 1 ms) to exercise the issue report"
+        type: boolean
 
 permissions:
   contents: read
@@ -42,8 +47,12 @@ jobs:
         with:
           deno-version: "2.9.7"
 
+      # A drill sets a budget no request can meet, so the run fails and the
+      # reporting step is exercised without anything being wrong.
       - name: Probe production search
         id: probe
+        env:
+          BUDGET_HOME_PAGE_MS: ${{ inputs.drill && '1' || '1500' }}
         run: |
           PROBE_OUTPUT="${RUNNER_TEMP}/search-probe.txt"
           STATUS=0
