@@ -57,9 +57,8 @@ test.describe("admin redesign — /admin/links", () => {
   ): Promise<string> {
     const token = "zzpwbulk" + Date.now() + Math.floor(Math.random() * 1e6);
     for (let i = 0; i < n; i++) {
-      await request.post("/admin/links", {
+      const created = await request.post("/admin/links/new", {
         form: {
-          _action: "create",
           categoryId: String(SEED_SUBCATEGORY),
           url: `https://${token}-${i}.example/x`,
           title: `${token} item ${i}`,
@@ -67,6 +66,7 @@ test.describe("admin redesign — /admin/links", () => {
         },
         maxRedirects: 0,
       });
+      expect(created.status(), "the new-link form redirects once the link exists").toBe(303);
     }
     return token;
   }
@@ -115,6 +115,29 @@ test.describe("admin redesign — /admin/links", () => {
       await expect(page.locator(".admin-toast-host")).toContainText(/of 3/, {
         timeout: 8000,
       });
+    } finally {
+      await cleanupToken(page.request, token);
+    }
+  });
+
+  test("search: a pending link is found by a common word under the Pending filter", async ({ adminPage: page }) => {
+    const token = await seedLinks(page.request, 1);
+    try {
+      const seeded = await page.request.get(
+        `/admin/api/search?q=${token}&scope=links&limit=50`,
+      );
+      const ids = (await seeded.json()).links.map((l: { id: number }) => l.id);
+      expect(ids).toHaveLength(1);
+      const held = await page.request.post("/admin/api/bulk-status", {
+        data: { ids, status: "pending" },
+        headers: { "content-type": "application/json" },
+      });
+      expect(held.ok()).toBe(true);
+
+      await page.goto("/admin/links?q=https&status=pending", { waitUntil: "networkidle" });
+      await expect(
+        page.locator("table.admin-table tbody tr", { hasText: token }),
+      ).toHaveCount(1);
     } finally {
       await cleanupToken(page.request, token);
     }
