@@ -19,6 +19,7 @@ const url_facts = @import("facts/url_facts.zig");
 const entities = @import("facts/entities.zig");
 const subtree = @import("subtree.zig");
 const scratch_memory = @import("scratch.zig");
+const maintenance = @import("maintenance.zig");
 const vector_index = @import("vector_index.zig");
 
 const log = std.log.scoped(.binary);
@@ -51,6 +52,8 @@ pub const SubStatus = enum(u8) {
     embedding_model_mismatch = 11,
     /// The question reads more postings, facts or groups than one request may: narrow it.
     too_broad = 12,
+    /// A verifier pass published nothing because writes landed while it counted: run it again.
+    writes_during_pass = 13,
 };
 
 pub const StatusPair = struct {
@@ -78,6 +81,7 @@ pub fn map_error_with_sub_status(err: anyerror) StatusPair {
             .sub_status = .too_broad,
         },
         error.SnapshotInProgress => .{ .status = .err, .sub_status = .already_in_progress },
+        error.WritesDuringPass => .{ .status = .err, .sub_status = .writes_during_pass },
         error.EmbeddingModelMismatch => .{
             .status = .invalid,
             .sub_status = .embedding_model_mismatch,
@@ -1936,33 +1940,80 @@ fn write_index_health_frame(state_snapshot: anytype, response: []u8) usize {
     return offset;
 }
 
+// One job of the maintenance tail: phase, start and finish in wall-clock seconds, and the status
+// pair of the last finished run, which means nothing while the finish time is zero.
+const maintenance_job_bytes: usize = 1 + 8 + 8 + 1 + 1;
+/// Trailing bytes of the index-health frame (ops 18 and 19): the verifier job, the rebuild job
+/// and the three counts of the last rebuild that succeeded. Appended after the repair-queue
+/// fields, so a client written before them reads the frame as it always did.
+pub const maintenance_tail_bytes: usize = 2 * maintenance_job_bytes + 3 * @sizeOf(u64);
+
+fn write_maintenance_job(response: []u8, start: usize, job: *const maintenance.Job) usize {
+    assert(start + maintenance_job_bytes <= response.len);
+    assert(job.started_at >= 0);
+    assert(job.finished_at >= 0);
+    if (job.failure != null) assert(job.finished_at > 0);
+    if (job.phase == .running) assert(job.started_at > 0);
+    const pair = if (job.failure) |failure| map_error_with_sub_status(failure) else pair_ok;
+    var offset = start;
+    response[offset] = @intFromEnum(job.phase);
+    offset += 1;
+    std.mem.writeInt(i64, response[offset..][0..8], job.started_at, .little);
+    offset += 8;
+    std.mem.writeInt(i64, response[offset..][0..8], job.finished_at, .little);
+    offset += 8;
+    response[offset] = @intFromEnum(pair.status);
+    response[offset + 1] = @intFromEnum(pair.sub_status);
+    offset += 2;
+    assert(offset == start + maintenance_job_bytes);
+    return offset;
+}
+
+fn write_maintenance_tail(response: []u8, start: usize, jobs: *const maintenance.Snapshot) usize {
+    assert(start + maintenance_tail_bytes <= response.len);
+    var offset = write_maintenance_job(response, start, &jobs.verifier);
+    offset = write_maintenance_job(response, offset, &jobs.rebuild);
+    offset = write_u64s(response, offset, &.{
+        jobs.rebuild_stats.categories_rebuilt,
+        jobs.rebuild_stats.links_rebuilt,
+        jobs.rebuild_stats.queue_entries_drained,
+    });
+    assert(offset == start + maintenance_tail_bytes);
+    return offset;
+}
+
 fn handle_index_health(db: *Directory, response: []u8, op_byte: u8) usize {
+    // The jobs are read first: the worker publishes a pass before it marks the job finished, so
+    // a job read as finished always comes with counts at least as new as that pass.
+    const jobs = db.maintenance.snapshot(db.io);
     const state_snapshot = db.verifier_state.snapshot(db);
-    const offset = write_index_health_frame(&state_snapshot, response);
-    assert(offset >= response_header_size + 8 + 1 + 4 * 8);
+    var offset = write_index_health_frame(&state_snapshot, response);
+    offset = write_maintenance_tail(response, offset, &jobs);
+    assert(offset >= response_header_size + 8 + 1 + 4 * 8 + maintenance_tail_bytes);
     assert(offset <= response.len);
     write_ok_header(response, op_byte, offset, 0);
     return offset;
 }
 
-// A pass that failed or was discarded published nothing, so answering with the health frame
-// would present the previous pass, or the never-run zero, as the one just requested.
+// Ops 19 and 20 only ask: the scan reads the whole store, minutes on a large one, and a reactor
+// thread that ran it would serve nobody for that long. The maintenance worker runs it and the
+// caller follows it through the tail of the health frame. Without that worker nothing would
+// ever run the request, so the op fails instead of answering "pending" for good.
 fn handle_run_verifier(db: *Directory, response: []u8, op_byte: u8) usize {
-    @import("verifier.zig").run_once(db, &db.verifier_state) catch |err| {
-        log.warn("run_verifier failed: {}", .{err});
-        return write_mapped_error(response, op_byte, err);
-    };
+    if (db.verifier_worker == null) return write_error_response(response, op_byte, .err);
+    maintenance.request(db, .verifier);
     const written = handle_index_health(db, response, op_byte);
-    assert(written >= response_header_size);
+    assert(written >= response_header_size + maintenance_tail_bytes);
     return written;
 }
 
+// The frame keeps its three counts for clients written when the op ran the rebuild itself; they
+// are those of the last rebuild that succeeded, zero before the first. The run this request
+// started, or joined, is followed through op 18.
 fn handle_rebuild_index(db: *Directory, response: []u8, op_byte: u8) usize {
-    const repair = @import("repair/repair.zig");
-    const stats = repair.rebuild_all_indices(db) catch |err| {
-        log.err("rebuild_index failed: {}", .{err});
-        return write_mapped_error(response, op_byte, err);
-    };
+    if (db.verifier_worker == null) return write_error_response(response, op_byte, .err);
+    maintenance.request(db, .rebuild);
+    const stats = db.maintenance.snapshot(db.io).rebuild_stats;
     const written = write_u64_frame(
         response,
         op_byte,
@@ -2447,62 +2498,138 @@ test "index_health response carries slug_path_repair_queue fields" {
     const offset = handle_index_health(db, &response, @intFromEnum(Op.index_health));
     try std.testing.expect(offset > response_header_size + 9);
 
-    const queue_depth = std.mem.readInt(u64, response[offset - 32 ..][0..8], .little);
+    const tail_offset = offset - maintenance_tail_bytes;
+    const queue_depth = std.mem.readInt(u64, response[tail_offset - 32 ..][0..8], .little);
     try std.testing.expectEqual(@as(u64, 1), queue_depth);
 }
 
-// Goal: op 19 never answers ok for a pass that published nothing. Method: a writer thread
-// creates links while op 19 runs, each time on a fresh verifier state; an ok reply must carry a
-// published pass (last_run_at above zero), and at least one pass must be discarded for writes.
-test "run_verifier (19): a pass discarded for writes is not reported as completed" {
-    const allocator = std.testing.allocator;
-    var temporary_directory = std.testing.tmpDir(.{});
-    defer temporary_directory.cleanup();
-    var db = try Directory.open_test_instance(allocator, &temporary_directory);
-    defer db.deinit_test_instance();
+const MaintenanceTail = struct {
+    verifier_phase: maintenance.Phase,
+    verifier_finished_at: i64,
+    verifier_status: u8,
+    rebuild_phase: maintenance.Phase,
+    rebuild_finished_at: i64,
+    rebuild_status: u8,
 
-    const top_text: operations.CategoryText = .{ .name = "Top", .slug = "top", .description = "" };
-    const top = try operations.create_category(db, 0, top_text);
-    var stop = std.atomic.Value(bool).init(false);
-    const thread = try std.Thread.spawn(.{}, RunVerifierProbeWriter.run, .{ db, top, &stop });
-
-    var discarded: u32 = 0;
-    var unpublished_ok: u32 = 0;
-    for (0..1000) |_| {
-        db.verifier_state = .{};
-        var response: [4096]u8 = undefined;
-        _ = handle_run_verifier(db, &response, @intFromEnum(Op.run_verifier));
-        if (response[5] == @intFromEnum(Status.ok)) {
-            if (db.verifier_state.last_run_at == 0) {
-                unpublished_ok += 1;
-                break;
-            }
-        } else {
-            discarded += 1;
-            break;
-        }
-    }
-    stop.store(true, .release);
-    thread.join();
-
-    try std.testing.expectEqual(@as(u32, 0), unpublished_ok);
-    try std.testing.expect(discarded > 0);
-}
-
-const RunVerifierProbeWriter = struct {
-    fn run(directory: *Directory, parent: u64, stop: *std.atomic.Value(bool)) void {
-        assert(parent != 0);
-        var url_buffer: [64]u8 = undefined;
-        for (0..100_000) |index| {
-            if (stop.load(.acquire)) return;
-            const url = std.fmt.bufPrint(&url_buffer, "https://v{d}.example", .{index}) catch
-                unreachable;
-            assert(url.len > 0);
-            const text: operations.LinkText = .{ .url = url, .title = "x", .description = "" };
-            _ = operations.create_link(directory, parent, text) catch {};
-        }
+    fn read(frame: []const u8) MaintenanceTail {
+        assert(frame.len >= response_header_size + maintenance_tail_bytes);
+        const tail = frame[frame.len - maintenance_tail_bytes ..];
+        const rebuild = tail[maintenance_job_bytes..];
+        return .{
+            .verifier_phase = @enumFromInt(tail[0]),
+            .verifier_finished_at = std.mem.readInt(i64, tail[9..17], .little),
+            .verifier_status = tail[17],
+            .rebuild_phase = @enumFromInt(rebuild[0]),
+            .rebuild_finished_at = std.mem.readInt(i64, rebuild[9..17], .little),
+            .rebuild_status = rebuild[17],
+        };
     }
 };
+
+// Polls op 18 until neither job is pending or running; 30 s is far past a scan of a test store.
+fn wait_maintenance_idle(db: *Directory, response: []u8) !MaintenanceTail {
+    for (0..3000) |_| {
+        const offset = handle_index_health(db, response, @intFromEnum(Op.index_health));
+        const tail = MaintenanceTail.read(response[0..offset]);
+        if (tail.verifier_phase == .idle and tail.rebuild_phase == .idle) return tail;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+    }
+    return error.MaintenanceStillRunning;
+}
+
+fn wait_maintenance_running(db: *Directory, kind: maintenance.Kind) !void {
+    for (0..3000) |_| {
+        const jobs = db.maintenance.snapshot(db.io);
+        const job = if (kind == .verifier) jobs.verifier else jobs.rebuild;
+        assert(job.run_count <= 1);
+        if (job.phase == .running) return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+    }
+    return error.MaintenanceNeverStarted;
+}
+
+// Goal: ops 19 and 20 answer without running the scan, repeated requests cost one run each, and
+// the worker's result shows in op 18. Method: the test holds write_mutex, which both scans take
+// first, so a handler that ran a scan itself would never return; it then requests each scan
+// twice while pending and once more while the rebuild is stuck in progress, releases the mutex
+// and reads the outcome from the health frame.
+test "run_verifier (19), rebuild_index (20): asked on a reactor, run once by the worker" {
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    var db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    try db.recover();
+
+    var response: [4096]u8 = undefined;
+    _ = handle_run_verifier(db, &response, @intFromEnum(Op.run_verifier));
+    try std.testing.expectEqual(@intFromEnum(Status.err), response[5]);
+    db.start_background_threads();
+
+    // The rebuild is asked for first: the worker prefers it, so whenever its tick lands it
+    // takes the rebuild, and the wait below cannot find the verifier stuck in its place.
+    db.write_mutex.lockUncancelable(db.io);
+    for (0..2) |_| {
+        const rebuilt = handle_rebuild_index(db, &response, @intFromEnum(Op.rebuild_index));
+        try std.testing.expectEqual(@intFromEnum(Status.ok), response[5]);
+        try std.testing.expectEqual(response_header_size + 3 * @sizeOf(u64), rebuilt);
+        const offset = handle_run_verifier(db, &response, @intFromEnum(Op.run_verifier));
+        try std.testing.expectEqual(@intFromEnum(Status.ok), response[5]);
+        const tail = MaintenanceTail.read(response[0..offset]);
+        try std.testing.expect(tail.verifier_phase != .idle);
+        try std.testing.expectEqual(@as(i64, 0), tail.verifier_finished_at);
+    }
+    wait_maintenance_running(db, .rebuild) catch |err| {
+        db.write_mutex.unlock(db.io);
+        return err;
+    };
+    _ = handle_rebuild_index(db, &response, @intFromEnum(Op.rebuild_index));
+    db.write_mutex.unlock(db.io);
+
+    const tail = try wait_maintenance_idle(db, &response);
+    try std.testing.expect(tail.verifier_finished_at > 0);
+    try std.testing.expect(tail.rebuild_finished_at > 0);
+    try std.testing.expectEqual(@intFromEnum(Status.ok), tail.verifier_status);
+    try std.testing.expectEqual(@intFromEnum(Status.ok), tail.rebuild_status);
+    const last_run_at = std.mem.readInt(i64, response[response_header_size..][0..8], .little);
+    try std.testing.expect(last_run_at > 0);
+    const jobs = db.maintenance.snapshot(db.io);
+    try std.testing.expectEqual(@as(u64, 1), jobs.verifier.run_count);
+    try std.testing.expectEqual(@as(u64, 1), jobs.rebuild.run_count);
+}
+
+// Goal: a stop is clean with a request still waiting and with a scan in progress. Method: one
+// instance is closed right after the request; on another the test holds write_mutex until the
+// worker is inside the rebuild, releases it and closes. The leak-checking allocator and the
+// joins inside deinit are the proof; the stop waits for the scan in progress and no longer.
+test "run_verifier (19), rebuild_index (20): shutdown with a run pending or in progress" {
+    var response: [4096]u8 = undefined;
+    {
+        var temporary_directory = std.testing.tmpDir(.{});
+        defer temporary_directory.cleanup();
+        var db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+        defer db.deinit_test_instance();
+        try db.recover();
+        db.start_background_threads();
+        _ = handle_run_verifier(db, &response, @intFromEnum(Op.run_verifier));
+        _ = handle_rebuild_index(db, &response, @intFromEnum(Op.rebuild_index));
+        try std.testing.expectEqual(@intFromEnum(Status.ok), response[5]);
+    }
+    {
+        var temporary_directory = std.testing.tmpDir(.{});
+        defer temporary_directory.cleanup();
+        var db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+        defer db.deinit_test_instance();
+        try db.recover();
+        db.start_background_threads();
+
+        db.write_mutex.lockUncancelable(db.io);
+        _ = handle_rebuild_index(db, &response, @intFromEnum(Op.rebuild_index));
+        _ = handle_run_verifier(db, &response, @intFromEnum(Op.run_verifier));
+        const running = wait_maintenance_running(db, .rebuild);
+        db.write_mutex.unlock(db.io);
+        try running;
+    }
+}
 
 // Every operation error maps to the (status, sub_status) pair the client is written to expect.
 test "map_error_with_sub_status: maps each known error to its pair" {

@@ -122,6 +122,7 @@ export const enum SubStatus {
   DuplicateSlug = 10,
   EmbeddingModelMismatch = 11,
   TooBroad = 12,
+  WritesDuringPass = 13,
 }
 
 export const STATUS_MSG: Record<number, string> = {
@@ -149,6 +150,7 @@ export const SUB_STATUS_MSG: Record<number, string> = {
   10: "duplicate slug",
   11: "embedding model mismatch",
   12: "too broad",
+  13: "writes during pass",
 };
 
 export const CATEGORY_SIZE = 1288;

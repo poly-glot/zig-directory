@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const zigstore = @import("zigstore");
 const subtree_module = @import("subtree.zig");
 const verifier = @import("verifier.zig");
+const maintenance_module = @import("maintenance.zig");
 const changeset = @import("changeset.zig");
 const apply_module = @import("apply/apply.zig");
 const wal_apply = @import("wal/wal_apply.zig");
@@ -182,6 +183,7 @@ pub const Directory = struct {
     scratch_pool: scratch_memory.Pool,
 
     verifier_state: verifier.VerifierState,
+    maintenance: maintenance_module.State = .{},
     verifier_worker: ?*zigstore.Worker,
     verifier_interval_ns: u64,
 
@@ -683,10 +685,19 @@ pub const Directory = struct {
             log.warn("Memtable flusher thread failed to start", .{});
             break :blk null;
         };
+        // The verifier worker is the maintenance worker: it wakes every second, runs the
+        // verifier when its interval has passed, and runs the scans ops 19 and 20 ask for.
+        maintenance_module.schedule(self);
         self.verifier_worker = self.store.spawnWorker(self, .{
-            .interval_ns = self.verifier_interval_ns,
-            .tick = &verify_tick,
-        }) catch null;
+            .interval_ns = @as(u64, maintenance_module.tick_interval_ms) * std.time.ns_per_ms,
+            .tick = &maintenance_tick,
+        }) catch blk: {
+            log.warn(
+                "Maintenance worker failed to start — no verifier pass, ops 19 and 20 fail",
+                .{},
+            );
+            break :blk null;
+        };
         self.repair_worker = self.store.spawnWorker(self, .{
             .interval_ns = @as(u64, self.config.repair_worker_interval_ms) * std.time.ns_per_ms,
             .tick = &repair_tick,
@@ -949,9 +960,8 @@ pub const Directory = struct {
         try as_directory(context).drain_all_memtables();
     }
 
-    fn verify_tick(context: *anyopaque) anyerror!void {
-        const self = as_directory(context);
-        try verifier.run_once(self, &self.verifier_state);
+    fn maintenance_tick(context: *anyopaque) anyerror!void {
+        maintenance_module.tick_once(as_directory(context));
     }
 
     fn repair_tick(context: *anyopaque) anyerror!void {

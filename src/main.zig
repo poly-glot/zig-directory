@@ -237,6 +237,7 @@ test {
     _ = binary_protocol;
     _ = subtree;
     _ = verifier;
+    _ = @import("maintenance.zig");
     _ = @import("wal/wal_apply.zig");
     _ = @import("e2e_test.zig");
     _ = @import("tidy.zig");

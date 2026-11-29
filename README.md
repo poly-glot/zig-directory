@@ -466,6 +466,7 @@ zig-directory/
 │   ├── changeset.zig                     Typed ChangeSet effects + encoder/decoder (WAL op 100)
 │   ├── subtree.zig                       Descendant collection and cache for browse_path / list_subtree_links
 │   ├── verifier.zig                      Background invariant verifier (warn-only)
+│   ├── maintenance.zig                   Runs the verifier (op 19, periodic) and rebuild (op 20) on one worker
 │   ├── header_upgrade.zig                Boot-time store.dat header rewrite, format 5 → 6 → 7 → 8 → 9
 │   ├── ranking.zig                       Scored ids, bounded top-k, reciprocal rank fusion
 │   ├── vector_index.zig                  In-memory int8 link-vector matrix and nearest scan

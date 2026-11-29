@@ -2,6 +2,7 @@ import type { IndexHealthEntry } from "../../../lib/dmoz-client.ts";
 import TypedConfirmForm from "../../../islands/TypedConfirmForm.tsx";
 import {
   CONFIRM_FIELD,
+  driftLabel,
   MAINTENANCE_COST,
   rebuildPhrase,
 } from "../../../lib/integrity-actions.ts";
@@ -9,20 +10,20 @@ import RowActions from "../RowActions/RowActions.tsx";
 
 interface Props {
   idx: IndexHealthEntry;
+  verified: boolean;
 }
 
-export function pctLabel(bp: number): string {
-  return (bp / 100).toFixed(2) + "%";
-}
+const WARN_DRIFT_BP = 1000;
 
-function CoverageDot({ entry }: { entry: IndexHealthEntry }) {
-  if (entry.coverageBp >= 9990) {
-    return <span class="status-dot">{pctLabel(entry.coverageBp)}</span>;
-  }
-  if (entry.coverageBp >= 9000) {
-    return <span class="status-dot warn">{pctLabel(entry.coverageBp)}</span>;
-  }
-  return <span class="status-dot pending">{pctLabel(entry.coverageBp)}</span>;
+function DriftDot(
+  { driftBp, verified }: { driftBp: number; verified: boolean },
+) {
+  if (!verified) return <span class="muted">not verified</span>;
+  if (driftBp === 0) return <span class="status-dot">clean</span>;
+
+  const tone = driftBp <= WARN_DRIFT_BP ? "warn" : "pending";
+
+  return <span class={`status-dot ${tone}`}>{driftLabel(driftBp)}</span>;
 }
 
 function RebuildButton({ name }: { name: string }) {
@@ -41,8 +42,8 @@ function RebuildButton({ name }: { name: string }) {
   );
 }
 
-export default function IntegrityIndexRow({ idx }: Props) {
-  const canRebuild = idx.coverageBp < 10000 && idx.name !== "links_by_id";
+export default function IntegrityIndexRow({ idx, verified }: Props) {
+  const canRebuild = idx.driftBp > 0 && idx.name !== "links_by_id";
   return (
     <tr key={idx.name}>
       <td>
@@ -51,7 +52,7 @@ export default function IntegrityIndexRow({ idx }: Props) {
       <td>{idx.primaryCount.toLocaleString()}</td>
       <td>{idx.secondaryCount.toLocaleString()}</td>
       <td>
-        <CoverageDot entry={idx} />
+        <DriftDot driftBp={idx.driftBp} verified={verified} />
       </td>
       <td>
         <RowActions>

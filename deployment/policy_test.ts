@@ -204,3 +204,23 @@ Deno.test("every third-party action is pinned to a full commit SHA", () => {
 
   assertEquals(unpinned, []);
 });
+
+Deno.test("the backend image builds from digest-pinned bases and a checksummed Zig toolchain", () => {
+  const dockerfile = readText("Dockerfile.backend");
+  const bases = dockerfile.split("\n").filter((line) =>
+    line.startsWith("FROM ")
+  );
+
+  assertEquals(bases.length, 2);
+  for (const base of bases) {
+    assert(/^FROM \S+@sha256:[0-9a-f]{64}( AS \S+)?$/.test(base), base);
+  }
+  assert(dockerfile.includes("sha256sum -c"));
+  assert(!/curl [^\n]*\\?\n?\s*\|\s*tar/.test(dockerfile));
+  for (const arch of ["AARCH64", "X86_64"]) {
+    assert(
+      new RegExp(`^ARG ZIG_SHA256_${arch}=[0-9a-f]{64}$`, "m").test(dockerfile),
+      arch,
+    );
+  }
+});

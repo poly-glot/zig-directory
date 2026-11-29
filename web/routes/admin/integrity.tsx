@@ -11,14 +11,14 @@ import {
   loadAdminContext,
 } from "../../lib/admin-context.ts";
 import { relativeTime } from "../../lib/format.ts";
-import IntegrityIndexRow, {
-  pctLabel,
-} from "../../components/admin/IntegrityIndexRow/IntegrityIndexRow.tsx";
+import IntegrityIndexRow from "../../components/admin/IntegrityIndexRow/IntegrityIndexRow.tsx";
 import TypedConfirmForm from "../../islands/TypedConfirmForm.tsx";
 import {
   applyIntegrityAction,
   CONFIRM_FIELD,
+  driftLabel,
   MAINTENANCE_COST,
+  maintenanceLines,
   RUN_VERIFIER_PHRASE,
 } from "../../lib/integrity-actions.ts";
 
@@ -54,17 +54,18 @@ export const handler = define.handlers<Data>({
 function summaryCells(snapshot: IndexHealthSnapshot | null) {
   const totalIndices = snapshot?.indices.length ?? 0;
   const driftedCount = snapshot
-    ? snapshot.indices.filter((i) => i.coverageBp < 10000).length
+    ? snapshot.indices.filter((i) => i.driftBp > 0).length
     : 0;
-  const minCoverage = snapshot && snapshot.indices.length > 0
-    ? snapshot.indices.reduce((m, i) => Math.min(m, i.coverageBp), 10000)
-    : 10000;
+  const maxDrift = snapshot
+    ? snapshot.indices.reduce((m, i) => Math.max(m, i.driftBp), 0)
+    : 0;
+  const verified = (snapshot?.lastRunAt ?? 0) > 0;
   const lastRunRel = snapshot ? relativeTime(snapshot.lastRunAt) : "never";
   return [
     { label: "Last verifier run", value: lastRunRel },
     { label: "Indices", value: String(totalIndices) },
     { label: "Drifted", value: String(driftedCount) },
-    { label: "Min coverage", value: pctLabel(minCoverage) },
+    { label: "Max drift", value: verified ? driftLabel(maxDrift) : "—" },
   ];
 }
 
@@ -83,12 +84,16 @@ export default define.page<typeof handler>(function IntegrityPage(props) {
       tabsTrailing={<AdminStatusChip healthy={adminCtx.healthy} />}
     >
       <p class="lede mt-16">
-        Per-index coverage snapshot from the verifier. Re-derive any index that
-        has drifted below 100%.
+        Per-index drift from the last verifier pass: how far each index is from
+        what the primary records say it should hold. Re-derive any index that is
+        not clean.
       </p>
 
       {message && <Banner variant="success" message={message} />}
       {error && <Banner variant="error" message={`Error: ${error}`} />}
+      {maintenanceLines(snapshot).map((line) => (
+        <Banner key={line} variant="info" message={line} />
+      ))}
 
       <div class="mt-16">
         <KpiStrip cells={summaryCells(snapshot)} compact />
@@ -98,11 +103,15 @@ export default define.page<typeof handler>(function IntegrityPage(props) {
         ? (
           <>
             <AdminTable
-              columns={["Index", "Primary", "Secondary", "Coverage", "Actions"]}
+              columns={["Index", "Expected", "Observed", "Drift", "Actions"]}
               emptyMessage="No indices reported."
             >
               {snapshot.indices.map((idx) => (
-                <IntegrityIndexRow key={idx.name} idx={idx} />
+                <IntegrityIndexRow
+                  key={idx.name}
+                  idx={idx}
+                  verified={snapshot.lastRunAt > 0}
+                />
               ))}
             </AdminTable>
             <Banner variant="info" message={MAINTENANCE_COST} />

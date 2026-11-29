@@ -1,23 +1,32 @@
-import { DmozClient } from "./dmoz-client.ts";
-import { getKv } from "./kv-users.ts";
+import {
+  getClient,
+  type IndexHealthSnapshot,
+  type MaintenanceJob,
+} from "./dmoz-client.ts";
+import { STATUS_MSG, SUB_STATUS_MSG } from "./dmoz-protocol.gen.ts";
+import { relativeTime } from "./format.ts";
 
-export const MAINTENANCE_TIMEOUT_MS = 30 * 60_000;
 export const CONFIRM_FIELD = "confirm";
 export const RUN_VERIFIER_PHRASE = "run verifier";
 
-const MAINTENANCE_POOL_SIZE = 1;
-const RUN_LOCK: Deno.KvKey = ["integrity_run"];
+export const MAINTENANCE_COST =
+  "This starts a scan of the whole store on the database's background " +
+  "worker: about fifteen minutes on the production store. Public pages " +
+  "keep being answered, but the scan reads the store from disk and slows " +
+  "them while it runs, and a rebuild that is not refused also holds back " +
+  "writes and category pages until it ends. Run it in a quiet period. " +
+  "Asking again while one is waiting or running does not start another.";
 
-interface RunLock {
-  startedAt: number;
-  expiresAt: number;
+const FULL_DRIFT_BP = 10000;
+
+export function driftLabel(driftBp: number): string {
+  if (driftBp === 0) return "clean";
+  if (driftBp > FULL_DRIFT_BP) return "over 100%";
+
+  return (driftBp / 100).toFixed(2) + "%";
 }
 
-export const MAINTENANCE_COST =
-  "This runs on one of the database's request threads and holds it until " +
-  "it finishes: about fifteen minutes on the production store. Public " +
-  "pages served by that thread wait or fail for that long. Run it only " +
-  "in a quiet period, and one at a time.";
+const FOLLOW_HINT = "Reload this page to follow it.";
 
 export interface ActionOutcome {
   message?: string;
@@ -28,76 +37,74 @@ export function rebuildPhrase(name: string): string {
   return `rebuild ${name}`;
 }
 
-async function withMaintenanceClient<T>(
-  work: (client: DmozClient) => Promise<T>,
-): Promise<T> {
-  const client = new DmozClient(undefined, undefined, MAINTENANCE_TIMEOUT_MS, {
-    poolSize: MAINTENANCE_POOL_SIZE,
-  });
-
-  try {
-    return await work(client);
-  } finally {
-    client.close();
+function requestedMessage(label: string, job?: MaintenanceJob): string {
+  if (job?.phase === "running") {
+    return `${label} is already running; no second run was started. ${FOLLOW_HINT}`;
   }
+
+  return `${label} requested; the database runs it in the background. ${FOLLOW_HINT}`;
+}
+
+function failureReason(job: MaintenanceJob): string {
+  const reason = job.subStatus === 0
+    ? STATUS_MSG[job.status]
+    : SUB_STATUS_MSG[job.subStatus];
+
+  return reason ?? `status ${job.status}`;
+}
+
+function jobLine(label: string, job: MaintenanceJob, detail = ""): string {
+  if (job.phase === "running") {
+    return `${label}: running, started ${relativeTime(job.startedAt)}.`;
+  }
+  if (job.phase === "pending") return `${label}: waiting to start.`;
+  if (job.finishedAt === 0) {
+    return `${label}: not run since the database started.`;
+  }
+
+  const finished = relativeTime(job.finishedAt);
+  if (job.status !== 0) {
+    return `${label}: last run failed ${finished} (${failureReason(job)}).`;
+  }
+
+  return `${label}: last run finished ${finished}${detail}.`;
+}
+
+export function maintenanceLines(
+  snapshot: IndexHealthSnapshot | null,
+): string[] {
+  const maintenance = snapshot?.maintenance;
+  if (!maintenance) return [];
+
+  const rebuilt = `: ${maintenance.categoriesRebuilt} category entries and ` +
+    `${maintenance.linksRebuilt} link entries rebuilt`;
+
+  return [
+    jobLine("Verifier", maintenance.verifier),
+    jobLine("Index rebuild", maintenance.rebuild, rebuilt),
+  ];
 }
 
 async function runVerifier(): Promise<ActionOutcome> {
-  const snapshot = await withMaintenanceClient((client) =>
-    client.runVerifier()
-  );
-  const finishedAt = new Date(snapshot.lastRunAt * 1000).toISOString();
+  const snapshot = await getClient().runVerifier();
 
-  return { message: `Verifier completed at ${finishedAt}.` };
+  return {
+    message: requestedMessage("Verifier run", snapshot.maintenance?.verifier),
+  };
 }
 
 async function rebuildIndex(name: string): Promise<ActionOutcome> {
-  const result = await withMaintenanceClient((client) =>
-    client.rebuildIndex(name)
-  );
+  const client = getClient();
+  await client.rebuildIndex(name);
+  const snapshot = await client.indexHealth();
 
   return {
-    message:
-      `Rebuilt ${name}: ${result.entriesInserted} entries inserted in ${result.elapsedMs} ms.`,
+    message: requestedMessage("Index rebuild", snapshot.maintenance?.rebuild),
   };
 }
 
 function unconfirmed(phrase: string): ActionOutcome {
   return { error: `Type "${phrase}" to confirm. Nothing was run.` };
-}
-
-function alreadyRunning(lock: RunLock): ActionOutcome {
-  const startedAt = new Date(lock.startedAt).toISOString();
-
-  return {
-    error: `An integrity action started at ${startedAt} is still running. ` +
-      "Nothing was started; reload this page later to see its result.",
-  };
-}
-
-async function withRunLock(
-  run: () => Promise<ActionOutcome>,
-  now: number = Date.now(),
-): Promise<ActionOutcome> {
-  const kv = await getKv();
-  const held = await kv.get<RunLock>(RUN_LOCK);
-  if (held.value && held.value.expiresAt > now) {
-    return alreadyRunning(held.value);
-  }
-
-  const lock: RunLock = {
-    startedAt: now,
-    expiresAt: now + MAINTENANCE_TIMEOUT_MS,
-  };
-  const taken = await kv.atomic().check(held)
-    .set(RUN_LOCK, lock, { expireIn: MAINTENANCE_TIMEOUT_MS }).commit();
-  if (!taken.ok) return alreadyRunning(lock);
-
-  try {
-    return await run();
-  } finally {
-    await kv.delete(RUN_LOCK);
-  }
 }
 
 export async function applyIntegrityAction(
@@ -113,7 +120,7 @@ export async function applyIntegrityAction(
         return unconfirmed(RUN_VERIFIER_PHRASE);
       }
 
-      return await withRunLock(runVerifier);
+      return await runVerifier();
     }
 
     if (action === "rebuild_index") {
@@ -121,7 +128,7 @@ export async function applyIntegrityAction(
         return unconfirmed(rebuildPhrase(name));
       }
 
-      return await withRunLock(() => rebuildIndex(name));
+      return await rebuildIndex(name);
     }
 
     return { error: "Unknown action." };
