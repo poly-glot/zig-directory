@@ -1,6 +1,8 @@
 import { assertEquals } from "jsr:@std/assert@^1";
 import { assert } from "jsr:@std/assert@^1";
+import { exportJWK, exportPKCS8, generateKeyPair } from "jose";
 import { issueFormStamp } from "../../../lib/form-stamp.ts";
+import { issueRefreshToken, registerClient } from "../../../lib/oauth.ts";
 import { createUser, getKv, getUserByEmail } from "../../../lib/kv-users.ts";
 import {
   type LimitScope,
@@ -117,35 +119,99 @@ Deno.test({
   },
 });
 
+function tokenRequest(fields: Record<string, string>): () => Request {
+  return () =>
+    new Request("http://directory.example/auth/oauth/token", {
+      method: "POST",
+      body: new URLSearchParams(fields),
+    });
+}
+
 Deno.test({
   ...kvTest,
   name:
-    "the token endpoint answers 429 past one client's limit and serves others",
+    "failed token requests are limited per client; unknown clients spend nothing",
   async fn() {
-    const tokenRequest = (clientId: string) => () =>
-      new Request("http://directory.example/auth/oauth/token", {
-        method: "POST",
-        body: new URLSearchParams({ grant_type: "x", client_id: clientId }),
-      });
+    const busy = await registerClient(["https://busy.example/cb"], "Busy");
+    const quiet = await registerClient(["https://quiet.example/cb"], "Quiet");
+    const failing = (clientId: string) =>
+      tokenRequest({ grant_type: "x", client_id: clientId });
 
     for (
       let attempt = 0;
       attempt < attemptsMax("token", "subject");
       attempt++
     ) {
-      assertEquals(await statusOf(token, tokenRequest("busy-client")), 400);
+      assertEquals(await statusOf(token, failing(busy.clientId)), 400);
+      assertEquals(await statusOf(token, failing("no-such-client")), 400);
     }
 
     const response = await callHandler(
       token,
       "POST",
-      contextFor(tokenRequest("busy-client")(), null, NAT_GATEWAY),
+      contextFor(failing(busy.clientId)(), null, NAT_GATEWAY),
     ) as Response;
     await response.body?.cancel();
 
     assertEquals(response.status, 429);
     assert(Number(response.headers.get("retry-after")) > 0);
-    assertEquals(await statusOf(token, tokenRequest("quiet-client")), 400);
+    assertEquals(await statusOf(token, failing(quiet.clientId)), 400);
+  },
+});
+
+Deno.test({
+  ...kvTest,
+  name: "successful token grants are never limited",
+  async fn() {
+    const { privateKey, publicKey } = await generateKeyPair("RS256", {
+      modulusLength: 2048,
+      extractable: true,
+    });
+    Deno.env.set(
+      "MCP_JWT_PRIVATE_KEY_PEM",
+      (await exportPKCS8(privateKey)).trim().replaceAll("\n", "\\n"),
+    );
+    Deno.env.set(
+      "MCP_JWT_PUBLIC_KEY_JWK",
+      JSON.stringify(await exportJWK(publicKey)),
+    );
+
+    try {
+      const user = await createUser("grant@example.com", "granted", "pw-12345");
+      const client = await registerClient(["https://ok.example/cb"], "Ok");
+      let refreshToken = await issueRefreshToken({
+        userId: user.id,
+        clientId: client.clientId,
+        scope: "mcp",
+        resource: "https://directory.example/mcp",
+      });
+
+      for (
+        let grant = 0;
+        grant < attemptsMax("token", "subject") + 5;
+        grant++
+      ) {
+        const response = await callHandler(
+          token,
+          "POST",
+          contextFor(
+            tokenRequest({
+              grant_type: "refresh_token",
+              client_id: client.clientId,
+              refresh_token: refreshToken,
+            })(),
+            null,
+            NAT_GATEWAY,
+          ),
+        ) as Response;
+
+        assertEquals(response.status, 200);
+        refreshToken = (await response.json()).refresh_token;
+      }
+    } finally {
+      Deno.env.delete("MCP_JWT_PRIVATE_KEY_PEM");
+      Deno.env.delete("MCP_JWT_PUBLIC_KEY_JWK");
+    }
   },
 });
 

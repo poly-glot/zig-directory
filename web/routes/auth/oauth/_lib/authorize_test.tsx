@@ -157,3 +157,21 @@ Deno.test({
     assertEquals(await statusOf("GET"), 429);
   },
 });
+
+Deno.test({
+  ...kvTest,
+  name: "valid authorize requests are never limited",
+  async fn() {
+    const client = await registerClient(["https://evil.example/landing"], "V");
+
+    for (let visit = 0; visit < CLIENT_LOOKUPS_MAX + 5; visit++) {
+      const response = await callHandler(
+        handler,
+        "GET",
+        contextFor(authorizeRequest(client.clientId, validAuthorizeQuery)),
+      ) as Response;
+
+      assertEquals(response.status, 303);
+    }
+  },
+});

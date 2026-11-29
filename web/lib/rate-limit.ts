@@ -32,12 +32,12 @@ export const RATE_LIMITS = {
     { scope: "address", attemptsMax: 30, windowMs: HOUR_MS },
   ],
   token: [
-    { scope: "site", attemptsMax: 600, windowMs: MINUTE_MS },
+    { scope: "site", attemptsMax: 3000, windowMs: MINUTE_MS },
     { scope: "subject", attemptsMax: 60, windowMs: MINUTE_MS },
     { scope: "address", attemptsMax: 120, windowMs: MINUTE_MS },
   ],
   authorize: [
-    { scope: "site", attemptsMax: 300, windowMs: MINUTE_MS },
+    { scope: "site", attemptsMax: 1500, windowMs: MINUTE_MS },
     { scope: "subject", attemptsMax: 60, windowMs: MINUTE_MS },
     { scope: "address", attemptsMax: 60, windowMs: MINUTE_MS },
   ],

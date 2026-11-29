@@ -11,6 +11,7 @@ import {
 import {
   clientAddress,
   consumeAttempt,
+  refundAttempt,
   retryAfterHeader,
 } from "../../../lib/rate-limit.ts";
 import { oauthError } from "./_lib/errors.ts";
@@ -91,11 +92,25 @@ async function refreshTokenGrant(form: FormData): Promise<Response> {
   });
 }
 
+function grant(
+  grantType: string | undefined,
+  form: FormData,
+): Promise<Response> | Response {
+  if (grantType === "authorization_code") return authorizationCodeGrant(form);
+  if (grantType === "refresh_token") return refreshTokenGrant(form);
+
+  return oauthError("unsupported_grant_type", "Unknown grant_type");
+}
+
 export const handler = define.handlers({
   async POST(ctx) {
     const form = await ctx.req.formData();
     const grantType = form.get("grant_type")?.toString();
     const clientId = form.get("client_id")?.toString() ?? "";
+
+    if (!(await resolveClient(clientId))) {
+      return oauthError("invalid_client", "Unknown client_id");
+    }
 
     const verdict = await consumeAttempt("token", {
       address: clientAddress(ctx.req, ctx.info),
@@ -110,16 +125,9 @@ export const handler = define.handlers({
       );
     }
 
-    if (!(await resolveClient(clientId))) {
-      return oauthError("invalid_client", "Unknown client_id");
-    }
+    const response = await grant(grantType, form);
+    if (response.ok) await refundAttempt(verdict);
 
-    if (grantType === "authorization_code") {
-      return await authorizationCodeGrant(form);
-    }
-    if (grantType === "refresh_token") {
-      return await refreshTokenGrant(form);
-    }
-    return oauthError("unsupported_grant_type", "Unknown grant_type");
+    return response;
   },
 });

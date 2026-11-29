@@ -19,6 +19,7 @@ const PUBLIC_ADDRESS = "203.0.113.9";
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const DAY_START = 20_000 * DAY_MS;
+const TOKEN_SITE_MAX = RATE_LIMITS.token[0].attemptsMax;
 
 function keysOf(action: RateLimitedAction, address: string): string[] {
   return limiterKeys(action, { address, subject: "s" }).map(({ rule, id }) =>
@@ -64,11 +65,11 @@ Deno.test("behind the shared gateway each action is keyed on the site and its su
     "site:all:300/60m",
   ]);
   assertEquals(keysOf("token", NAT_GATEWAY), [
-    "site:all:600/1m",
+    "site:all:3000/1m",
     "subject:s:60/1m",
   ]);
   assertEquals(keysOf("authorize", NAT_GATEWAY), [
-    "site:all:300/1m",
+    "site:all:1500/1m",
     "subject:s:60/1m",
   ]);
   assertEquals(keysOf("submission", NAT_GATEWAY), [
@@ -92,12 +93,12 @@ Deno.test("a public address adds its own key to every auth action", () => {
     `address:${PUBLIC_ADDRESS}:30/60m`,
   ]);
   assertEquals(keysOf("token", PUBLIC_ADDRESS), [
-    "site:all:600/1m",
+    "site:all:3000/1m",
     "subject:s:60/1m",
     `address:${PUBLIC_ADDRESS}:120/1m`,
   ]);
   assertEquals(keysOf("authorize", PUBLIC_ADDRESS), [
-    "site:all:300/1m",
+    "site:all:1500/1m",
     "subject:s:60/1m",
     `address:${PUBLIC_ADDRESS}:60/1m`,
   ]);
@@ -149,7 +150,7 @@ Deno.test({
     for (let attempt = 0; attempt < 60; attempt++) {
       assert((await consumeAttempt("token", client, now)).allowed);
     }
-    for (let attempt = 0; attempt < 600; attempt++) {
+    for (let attempt = 0; attempt < TOKEN_SITE_MAX; attempt++) {
       assertEquals((await consumeAttempt("token", client, now)).allowed, false);
     }
 
