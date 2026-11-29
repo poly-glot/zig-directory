@@ -370,11 +370,33 @@ fn write_section(directory: *Directory, writer: *std.Io.Writer, section: Section
     try writer.writeAll(&trailer);
 }
 
+// The words go to the payload through this many at a time: 32 KiB on the checkpoint worker's
+// stack.
+const url_bloom_words_per_copy: usize = 4096;
+
+/// The filter has no lock: a link insert sets bits with atomic ors while this runs. `put`
+/// reads its bytes twice, once for the CRC and once for the file, so handing it the live words
+/// let an insert land between the two reads and left a trailer that did not match the bytes;
+/// the restore then stopped at this section and both vector indexes behind it were scanned
+/// from the store. Each word is therefore loaded once into a private copy and the copy is
+/// what is hashed and written. A bit set after its word was copied is set again when the WAL
+/// tail is replayed, and a filter with extra bits is still a correct filter.
 fn write_url_bloom(bloom: *const zigstore.BloomFilter, payload: *SectionWriter) !void {
     assert(bloom.num_bits % 64 == 0);
     assert(bloom.bits.len * 64 == bloom.num_bits);
     try payload.put_u64(bloom.num_bits);
-    try payload.put(std.mem.sliceAsBytes(bloom.bits));
+
+    var copy: [url_bloom_words_per_copy]u64 = undefined;
+    const copies = try std.math.divCeil(usize, bloom.bits.len, url_bloom_words_per_copy);
+    var copied: usize = 0;
+    for (0..copies) |_| {
+        const words = bloom.bits[copied..][0..@min(copy.len, bloom.bits.len - copied)];
+        assert(words.len > 0);
+        for (words, copy[0..words.len]) |*word, *out| out.* = word.load(.monotonic);
+        try payload.put(std.mem.sliceAsBytes(copy[0..words.len]));
+        copied += words.len;
+    }
+    assert(copied == bloom.bits.len);
 }
 
 /// Restores every section the file carries, in order, and reports which indexes it filled.
@@ -678,6 +700,45 @@ test "drop_page_cache leaves no page of a synced file in the page cache" {
     @memset(content, 0);
     try testing.expectEqual(bytes, try file.readPositionalAll(testing.io, content, 0));
     try testing.expect(std.mem.allEqual(u8, content, 0x5a));
+}
+
+fn bloom_adder(bloom: *zigstore.BloomFilter, stop: *std.atomic.Value(bool)) void {
+    var key: [16]u8 = undefined;
+    var added: u64 = 0;
+    const adds_max: u64 = 1 << 40;
+    while (!stop.load(.acquire)) : (added += 1) {
+        assert(added < adds_max);
+        std.mem.writeInt(u64, key[0..8], added, .little);
+        std.mem.writeInt(u64, key[8..16], added *% 0x9e3779b97f4a7c15, .little);
+        bloom.add(&key);
+    }
+}
+
+// Goal: the bloom section's CRC matches the bytes written even while links are being inserted,
+// and the bytes read back as the section. Method: a thread adds keys to a filter sized as
+// production's while the section is written twenty times into a buffer; each time the CRC of
+// the bytes in the buffer must equal the one the section writer computed for its trailer.
+test "the url bloom section's crc matches its bytes while links are inserted" {
+    var bloom = try zigstore.BloomFilter.init(testing.allocator, 3_040_000 * 2);
+    defer bloom.deinit();
+    const out = try testing.allocator.alloc(u8, bloom.bits.len * 8 + 64);
+    defer testing.allocator.free(out);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const adder = try std.Thread.spawn(.{}, bloom_adder, .{ &bloom, &stop });
+    var mismatches: u32 = 0;
+    for (0..20) |_| {
+        var writer = std.Io.Writer.fixed(out);
+        var payload = SectionWriter.init(&writer);
+        try write_url_bloom(&bloom, &payload);
+        try testing.expectEqual(@as(usize, 8 + bloom.bits.len * 8), writer.end);
+        var check = std.hash.crc.Crc32.init();
+        check.update(out[0..writer.end]);
+        if (check.final() != payload.crc.final()) mismatches += 1;
+    }
+    stop.store(true, .release);
+    adder.join();
+    try testing.expectEqual(@as(u32, 0), mismatches);
 }
 
 // Goal: only a header from this binary, this store format and this checkpoint is accepted.
