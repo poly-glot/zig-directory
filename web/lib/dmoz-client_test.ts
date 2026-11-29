@@ -1,17 +1,23 @@
 import {
+  assert,
   assertEquals,
   assertInstanceOf,
   assertRejects,
+  assertThrows,
 } from "jsr:@std/assert@^1";
 import {
+  type BackendConnect,
   DmozClient,
   DmozError,
   FILTERED_PAGE_REQUESTS_MAX,
+  isBackendBusy,
+  LANE_IN_FLIGHT_MAX,
   Status,
 } from "./dmoz-client.ts";
 import { LINK_SIZE, Op } from "./dmoz-protocol.gen.ts";
 import {
   type FakeFrame,
+  hangUp,
   responseFrame,
   startFakeBackend,
 } from "./dmoz-fake-backend.ts";
@@ -59,6 +65,232 @@ Deno.test("an oversized frame fails only its own request and leaves the shared c
     client.close();
     await backend.close();
   }
+});
+
+function after<T>(ms: number, value: T): Promise<T> {
+  return new Promise((resolve) => setTimeout(() => resolve(value), ms));
+}
+
+function framesPerConnection(frames: FakeFrame[]): number[] {
+  const counts = new Map<number, number>();
+  for (const frame of frames) {
+    counts.set(frame.connection, (counts.get(frame.connection) ?? 0) + 1);
+  }
+  return [...counts.values()];
+}
+
+async function withSilencedResetLog<T>(work: () => Promise<T>): Promise<T> {
+  const originalError = console.error;
+  const lines: unknown[] = [];
+  console.error = (line: unknown) => lines.push(line);
+  try {
+    return await work();
+  } finally {
+    console.error = originalError;
+  }
+}
+
+Deno.test("concurrent requests spread evenly over the lanes", async () => {
+  const backend = startFakeBackend((frame) => after(50, pingOnly(frame)));
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 4,
+  });
+  try {
+    await Promise.all(Array.from({ length: 8 }, () => client.ping()));
+
+    assertEquals(backend.connectionCount(), 4);
+    assertEquals(framesPerConnection(backend.frames), [2, 2, 2, 2]);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a slow request on one lane does not delay a request on another", async () => {
+  const backend = startFakeBackend((frame) =>
+    after(frame.connection === 1 ? 300 : 0, pingOnly(frame))
+  );
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 2,
+  });
+  try {
+    const finished: string[] = [];
+    const slow = client.ping().then(() => finished.push("slow"));
+    const fast = client.ping().then(() => finished.push("fast"));
+    await Promise.all([slow, fast]);
+
+    assertEquals(finished, ["fast", "slow"]);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a timeout resets its own lane and leaves another lane's in-flight request intact", async () => {
+  const backend = startFakeBackend((frame) =>
+    frame.connection === 1 ? undefined : after(300, pingOnly(frame))
+  );
+  const client = new DmozClient("127.0.0.1", backend.port, 400, {
+    poolSize: 2,
+  });
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (line: string) => logged.push(line);
+  try {
+    const hung = assertRejects(
+      () => client.ping(),
+      Error,
+      "dmozdb ping timed out after",
+    );
+    await after(250, undefined);
+    const survivor = client.ping();
+
+    await hung;
+    await survivor;
+
+    assertEquals(backend.connectionCount(), 2);
+    assertEquals(logged.length, 1);
+    assertEquals(JSON.parse(logged[0]).dmozLaneReset, 0);
+    assertEquals(JSON.parse(logged[0]).rejected, 0);
+  } finally {
+    console.error = originalError;
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a request that timed out before its turn is never written", async () => {
+  const backend = startFakeBackend(pingOnly);
+  const slowConnect: BackendConnect = async (options) => {
+    await after(300, undefined);
+    return await Deno.connect(options);
+  };
+  const client = new DmozClient("127.0.0.1", backend.port, SHORT_TIMEOUT_MS, {
+    poolSize: 1,
+    connect: slowConnect,
+  });
+  try {
+    await withSilencedResetLog(async () => {
+      await assertRejects(() => client.ping(), Error, "timed out");
+      await after(300, undefined);
+    });
+
+    assertEquals(backend.connectionCount(), 1);
+    assertEquals(backend.frames.length, 0);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("when every lane is full the next request is refused at once as backend busy", async () => {
+  const backend = startFakeBackend(() => undefined);
+  const client = new DmozClient("127.0.0.1", backend.port, 5_000, {
+    poolSize: 2,
+  });
+  try {
+    const held = Array.from(
+      { length: 2 * LANE_IN_FLIGHT_MAX },
+      () => client.ping().catch(() => undefined),
+    );
+
+    const started = performance.now();
+    const error = await assertRejects(() => client.ping());
+    assert(isBackendBusy(error));
+    assert(performance.now() - started < 100);
+
+    client.close();
+    await Promise.all(held);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a read the server hung up on is retried once on a fresh connection", async () => {
+  const backend = startFakeBackend((frame) =>
+    frame.connection === 1 ? hangUp : pingOnly(frame)
+  );
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 1,
+  });
+  try {
+    await withSilencedResetLog(() => client.ping());
+
+    assertEquals(backend.connectionCount(), 2);
+    assertEquals(backend.frames.map((frame) => frame.connection), [1, 2]);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a read is retried once only, so a second hang-up fails it", async () => {
+  const backend = startFakeBackend(() => hangUp);
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 1,
+  });
+  try {
+    await withSilencedResetLog(() =>
+      assertRejects(() => client.ping(), Error, "connection lost")
+    );
+
+    assertEquals(backend.frames.length, 2);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a write the server hung up on is not retried", async () => {
+  const backend = startFakeBackend(() => hangUp);
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 1,
+  });
+  try {
+    await withSilencedResetLog(() =>
+      assertRejects(() => client.deleteLink(7), Error, "connection lost")
+    );
+
+    assertEquals(backend.frames.map((frame) => frame.op), [Op.DeleteLink]);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a frame the socket accepts a few bytes at a time is still sent whole", async () => {
+  const backend = startFakeBackend(() => responseFrame(Op.DeleteLink));
+  const trickle: BackendConnect = async (options) => {
+    const conn = await Deno.connect(options);
+    return {
+      read: (buffer) => conn.read(buffer),
+      write: (bytes) => conn.write(bytes.subarray(0, 3)),
+      close: () => conn.close(),
+    };
+  };
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 1,
+    connect: trickle,
+  });
+  try {
+    await client.deleteLink(7);
+
+    assertEquals(backend.frames.length, 1);
+    assertEquals(backend.frames[0].op, Op.DeleteLink);
+    assertEquals(
+      new DataView(backend.frames[0].payload.buffer).getBigUint64(0, true),
+      7n,
+    );
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a pool size outside 1..16 is refused when the client is built", () => {
+  assertThrows(() => new DmozClient("127.0.0.1", 1, 1_000, { poolSize: 0 }));
+  assertThrows(() => new DmozClient("127.0.0.1", 1, 1_000, { poolSize: 17 }));
 });
 
 interface FakeResponse {

@@ -11,6 +11,7 @@
  * operations-surface uplift slice.
  */
 
+import { type BackendTiming, backendTiming } from "./backend-timing.ts";
 import { BufferReader, BufferWriter, decoder, encoder } from "./buffer.ts";
 import {
   type Category,
@@ -19,6 +20,7 @@ import {
   LINK_SIZE,
   type LinkStatus,
   Op,
+  OP_NAME,
   readCategory,
   readLink,
   type Religion,
@@ -39,6 +41,34 @@ const REQUEST_HEADER_SIZE = 8;
 const RESPONSE_HEADER_SIZE = 10;
 const REQUEST_TIMEOUT_MS = 10_000;
 const REQUEST_FRAME_MAX_BYTES = 65_535;
+const POOL_SIZE_DEFAULT = 4;
+const POOL_SIZE_MAX = 16;
+
+export const LANE_IN_FLIGHT_MAX = 32;
+export const BACKEND_BUSY_STATUS = 0x100;
+
+const READ_ONLY_OPS: ReadonlySet<number> = new Set([
+  Op.GetLink,
+  Op.GetCategory,
+  Op.ListRootCategories,
+  Op.BrowsePath,
+  Op.ListChildren,
+  Op.ListLinks,
+  Op.Search,
+  Op.Stats,
+  Op.ListAllLinks,
+  Op.ListSubtreeLinks,
+  Op.IndexHealth,
+  Op.OpLatencyStats,
+  Op.ListLinksBySubmitter,
+  Op.GetCategoriesByIds,
+  Op.BreadcrumbsByIds,
+  Op.CountsByStatus,
+  Op.QueryLinks,
+  Op.MatchNames,
+  Op.Neighbours,
+  Op.Ping,
+]);
 
 /**
  * A filtered list page reads a bounded number of index rows on the server
@@ -494,89 +524,219 @@ export function isTooBroad(e: unknown): e is DmozError {
   return e instanceof DmozError && e.subStatus === SubStatus.TooBroad;
 }
 
-// ── DmozClient ────────────────────────────────────────────────
+export function isBackendBusy(e: unknown): e is DmozError {
+  return e instanceof DmozError && e.status === BACKEND_BUSY_STATUS;
+}
 
-export class DmozClient {
-  private host: string;
-  private port: number;
-  private conn: Deno.TcpConn | null = null;
-  private responseQueue: Array<{
-    resolve: (v: RawResponse) => void;
-    reject: (e: Error) => void;
-  }> = [];
+class LaneLostError extends Error {
+  constructor(message: string, public readonly retryable: boolean) {
+    super(message);
+    this.name = "LaneLostError";
+  }
+}
+
+type LaneConn = Pick<Deno.TcpConn, "read" | "write" | "close">;
+
+export type BackendConnect = (
+  options: Deno.ConnectOptions,
+) => Promise<LaneConn>;
+
+export interface DmozClientOptions {
+  poolSize?: number;
+  connect?: BackendConnect;
+}
+
+interface LaneRequest {
+  settled: boolean;
+  resolve(response: RawResponse): void;
+  reject(error: Error): void;
+}
+
+function opName(op: number): string {
+  return OP_NAME[op] ?? `op ${op}`;
+}
+
+function poolSizeFromEnv(): number {
+  const raw = Deno.env.get("DMOZDB_POOL_SIZE");
+  return raw === undefined || raw === "" ? POOL_SIZE_DEFAULT : Number(raw);
+}
+
+function validPoolSize(size: number): number {
+  const valid = Number.isInteger(size) && size >= 1 && size <= POOL_SIZE_MAX;
+  if (valid) return size;
+
+  throw new Error(
+    `DMOZDB_POOL_SIZE must be an integer from 1 to ${POOL_SIZE_MAX}, got ${size}`,
+  );
+}
+
+async function writeFrame(conn: LaneConn, frame: Uint8Array): Promise<void> {
+  let sent = 0;
+  while (sent < frame.length) {
+    sent += await conn.write(frame.subarray(sent));
+  }
+}
+
+function closeQuietly(conn: LaneConn): void {
+  try {
+    conn.close();
+  } catch {
+    return;
+  }
+}
+
+class Lane {
+  inFlight = 0;
+  private conn: LaneConn | null = null;
+  private awaiting: LaneRequest[] = [];
+  private unsent = new Set<LaneRequest>();
   private readBuffer: Uint8Array = new Uint8Array(0);
-  private readonly requestTimeoutMs: number;
-  /** Serializes all request send+queue operations so wire order matches queue order. */
   private sendChain: Promise<void> = Promise.resolve();
 
   constructor(
-    host?: string,
-    port?: number,
-    requestTimeoutMs: number = REQUEST_TIMEOUT_MS,
-  ) {
-    this.host = host ?? Deno.env.get("DMOZDB_HOST") ?? "localhost";
-    this.port = port ?? Number(Deno.env.get("DMOZDB_PORT") ?? "8080");
-    this.requestTimeoutMs = requestTimeoutMs;
-  }
+    private readonly index: number,
+    private readonly address: Deno.ConnectOptions,
+    private readonly connect: BackendConnect,
+  ) {}
 
-  // ── Connection management ─────────────────────────────────
+  send(
+    op: number,
+    frame: Uint8Array,
+    timeoutMs: number,
+    timing: BackendTiming | undefined,
+  ): Promise<RawResponse> {
+    const enqueuedAt = performance.now();
+    const { promise, resolve, reject } = Promise.withResolvers<RawResponse>();
 
-  private async ensureConnected(): Promise<Deno.TcpConn> {
-    if (this.conn) return this.conn;
-    try {
-      const conn = await Deno.connect({
-        hostname: this.host,
-        port: this.port,
-        transport: "tcp",
-      });
-      this.conn = conn;
-      this.readLoop(conn);
-      return conn;
-    } catch (e) {
-      this.conn = null;
-      throw new Error(
-        `Failed to connect to dmozdb at ${this.host}:${this.port}: ${e}`,
-      );
-    }
-  }
+    const settle = () => {
+      request.settled = true;
+      clearTimeout(timer);
+      this.unsent.delete(request);
+      this.inFlight -= 1;
+    };
 
-  private disconnect() {
-    if (this.conn) {
-      try {
-        this.conn.close();
-      } catch (e) {
-        console.error("Error closing connection:", e);
-      }
-      this.conn = null;
-    }
-    this.readBuffer = new Uint8Array(0);
-    const pending = this.responseQueue.splice(0);
-    for (const entry of pending) {
-      entry.reject(new Error("connection lost"));
-    }
+    const request: LaneRequest = {
+      settled: false,
+      resolve: (response) => {
+        if (request.settled) return;
+        settle();
+        resolve(response);
+      },
+      reject: (error) => {
+        if (request.settled) return;
+        settle();
+        reject(error);
+      },
+    };
+
+    const timer = setTimeout(() => {
+      const elapsedMs = Math.round(performance.now() - enqueuedAt);
+      const reason = `${opName(op)} timed out after ${elapsedMs}ms`;
+
+      request.reject(new Error(`dmozdb ${reason}`));
+      this.reset(reason);
+    }, timeoutMs);
+
+    this.inFlight += 1;
+    this.unsent.add(request);
+    this.sendChain = this.sendChain.then(async () => {
+      const written = await this.write(request, frame);
+      if (written && timing) timing.dbWaitMs += performance.now() - enqueuedAt;
+    });
+
+    return promise;
   }
 
   close(): void {
-    this.disconnect();
+    const unsent = [...this.unsent];
+    this.unsent.clear();
+
+    this.drop(false);
+    for (const request of unsent) {
+      request.reject(new LaneLostError("connection lost", false));
+    }
   }
 
-  // ── Read loop ─────────────────────────────────────────────
+  private async write(
+    request: LaneRequest,
+    frame: Uint8Array,
+  ): Promise<boolean> {
+    if (request.settled) return false;
 
-  private async readLoop(conn: Deno.TcpConn) {
+    let conn: LaneConn;
+    try {
+      conn = await this.connected();
+    } catch (e) {
+      const { hostname, port } = this.address;
+      request.reject(
+        new LaneLostError(
+          `Failed to connect to dmozdb at ${hostname}:${port}: ${e}`,
+          true,
+        ),
+      );
+      return false;
+    }
+    if (request.settled) return false;
+
+    this.unsent.delete(request);
+    this.awaiting.push(request);
+    try {
+      await writeFrame(conn, frame);
+      return true;
+    } catch (e) {
+      if (this.conn === conn) this.reset(`write failed: ${e}`);
+      return false;
+    }
+  }
+
+  private async connected(): Promise<LaneConn> {
+    if (this.conn) return this.conn;
+
+    const conn = await this.connect(this.address);
+    this.conn = conn;
+    this.readLoop(conn);
+    return conn;
+  }
+
+  private drop(retryable: boolean): number {
+    const conn = this.conn;
+    this.conn = null;
+    if (conn) closeQuietly(conn);
+
+    const responseStarted = this.readBuffer.length > 0;
+    this.readBuffer = new Uint8Array(0);
+
+    const dropped = this.awaiting.splice(0);
+    const rejected = dropped.filter((request) => !request.settled).length;
+    dropped.forEach((request, position) => {
+      const untouched = position > 0 || !responseStarted;
+      request.reject(
+        new LaneLostError("connection lost", retryable && untouched),
+      );
+    });
+    return rejected;
+  }
+
+  private reset(reason: string): void {
+    const rejected = this.drop(true);
+    console.error(
+      JSON.stringify({ dmozLaneReset: this.index, reason, rejected }),
+    );
+  }
+
+  private async readLoop(conn: LaneConn) {
     const buf = new Uint8Array(65536);
     while (this.conn === conn) {
       let n: number | null;
       try {
         n = await conn.read(buf);
       } catch (e) {
-        if (this.conn !== conn) return;
-        console.error("Read loop error:", e);
-        this.disconnect();
+        if (this.conn === conn) this.reset(`read failed: ${e}`);
         return;
       }
       if (this.conn !== conn) return;
       if (n === null) {
-        this.disconnect();
+        this.serverClosed();
         return;
       }
       const newBuf = new Uint8Array(this.readBuffer.length + n);
@@ -585,6 +745,15 @@ export class DmozClient {
       this.readBuffer = newBuf;
       this.drainFrames();
     }
+  }
+
+  private serverClosed(): void {
+    const idle = this.awaiting.length === 0 && this.readBuffer.length === 0;
+    if (idle) {
+      this.drop(false);
+      return;
+    }
+    this.reset("closed by server");
   }
 
   private drainFrames() {
@@ -615,11 +784,43 @@ export class DmozClient {
       const payload = this.readBuffer.slice(RESPONSE_HEADER_SIZE, totalLen);
       this.readBuffer = this.readBuffer.slice(totalLen);
 
-      const entry = this.responseQueue.shift();
+      const entry = this.awaiting.shift();
       if (entry) {
         entry.resolve({ status, subStatus, count, payload });
       }
     }
+  }
+}
+
+// ── DmozClient ────────────────────────────────────────────────
+
+export class DmozClient {
+  private readonly lanes: Lane[];
+  private readonly requestTimeoutMs: number;
+
+  constructor(
+    host?: string,
+    port?: number,
+    requestTimeoutMs: number = REQUEST_TIMEOUT_MS,
+    options: DmozClientOptions = {},
+  ) {
+    const address: Deno.ConnectOptions = {
+      hostname: host ?? Deno.env.get("DMOZDB_HOST") ?? "localhost",
+      port: port ?? Number(Deno.env.get("DMOZDB_PORT") ?? "8080"),
+      transport: "tcp",
+    };
+    const poolSize = validPoolSize(options.poolSize ?? poolSizeFromEnv());
+    const connect = options.connect ?? Deno.connect;
+
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.lanes = Array.from(
+      { length: poolSize },
+      (_, index) => new Lane(index, address, connect),
+    );
+  }
+
+  close(): void {
+    for (const lane of this.lanes) lane.close();
   }
 
   // ── Request / response ────────────────────────────────────
@@ -639,39 +840,50 @@ export class DmozClient {
       );
     }
 
-    const result = new Promise<RawResponse>((resolve, reject) => {
-      this.sendChain = this.sendChain.then(async () => {
-        try {
-          const conn = await this.ensureConnected();
-          this.responseQueue.push({ resolve, reject });
-          await conn.write(frame);
-        } catch (e) {
-          const idx = this.responseQueue.findIndex((entry) =>
-            entry.resolve === resolve
-          );
-          if (idx !== -1) this.responseQueue.splice(idx, 1);
-          reject(e instanceof Error ? e : new Error(String(e)));
-          this.disconnect();
-        }
-      });
-    });
-
-    return await this.settleWithin(result);
+    const timing = backendTiming.getStore();
+    const startedAt = performance.now();
+    try {
+      return await this.sendWithRetry(op, frame, timing);
+    } finally {
+      if (timing) {
+        timing.dbCalls += 1;
+        timing.dbMs += performance.now() - startedAt;
+      }
+    }
   }
 
-  private settleWithin(result: Promise<RawResponse>): Promise<RawResponse> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(
-          new Error(
-            `dmozdb request timed out after ${this.requestTimeoutMs}ms`,
-          ),
-        );
-        this.disconnect();
-      }, this.requestTimeoutMs);
-    });
-    return Promise.race([result, timeout]).finally(() => clearTimeout(timer));
+  private async sendWithRetry(
+    op: number,
+    frame: Uint8Array,
+    timing: BackendTiming | undefined,
+  ): Promise<RawResponse> {
+    const lane = this.leastBusyLane();
+    const deadline = performance.now() + this.requestTimeoutMs;
+
+    try {
+      return await lane.send(op, frame, this.requestTimeoutMs, timing);
+    } catch (e) {
+      const remainingMs = deadline - performance.now();
+      const retryable = e instanceof LaneLostError && e.retryable &&
+        READ_ONLY_OPS.has(op) && remainingMs > 0;
+      if (!retryable) throw e;
+
+      return await lane.send(op, frame, remainingMs, timing);
+    }
+  }
+
+  private leastBusyLane(): Lane {
+    let least = this.lanes[0];
+    for (const lane of this.lanes) {
+      if (lane.inFlight < least.inFlight) least = lane;
+    }
+    if (least.inFlight < LANE_IN_FLIGHT_MAX) return least;
+
+    throw new DmozError(
+      BACKEND_BUSY_STATUS,
+      SubStatus.None,
+      `dmozdb backend busy: all ${this.lanes.length} lanes hold ${LANE_IN_FLIGHT_MAX} requests`,
+    );
   }
 
   private assertOk(resp: RawResponse) {
