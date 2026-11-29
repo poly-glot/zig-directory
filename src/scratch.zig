@@ -116,9 +116,12 @@ const Slab = struct {
         new_len: usize,
         return_address: usize,
     ) ?[*]u8 {
-        assert(new_len <= slab_bytes_max);
-        assert(memory.len <= slab_bytes_max);
+        // The new length is the caller's request, not a value computed here: one the slab
+        // cannot hold answers null, which the caller reports as OutOfMemory.
+        const slab = from_context(context);
+        assert(slab.fixed.end_index <= slab.peak_bytes);
         if (!resize(context, memory, alignment, new_len, return_address)) return null;
+        assert(slab.fixed.end_index <= slab.peak_bytes);
         return memory.ptr;
     }
 
@@ -205,6 +208,7 @@ pub const Pool = struct {
         assert(pool.count <= slabs_max);
         for (pool.slabs[0..pool.count]) |*slab| {
             assert(slab.fixed.buffer.len == pool.slab_bytes);
+            assert(std.mem.isAligned(@intFromPtr(slab.fixed.buffer.ptr), std.heap.pageSize()));
             const mapping: []align(std.heap.page_size_min) u8 = @alignCast(slab.fixed.buffer);
             std.posix.munmap(mapping);
         }
@@ -427,4 +431,28 @@ test "scratch: a reserved pool is not resident until a request writes to it" {
     const claimed = try resident_bytes(current.?.fixed.buffer);
     try std.testing.expect(claimed >= std.heap.pageSize());
     try std.testing.expect(claimed <= 2 * huge_page_bytes);
+}
+
+// Goal: a growth request larger than any slab is refused, not asserted on, so a handler turns
+// it into a protocol error. Method: inside a request, grow a one-byte list to twice
+// slab_bytes_max and expect OutOfMemory with the list intact and the slab still usable.
+test "scratch: growing a list past the slab answers OutOfMemory" {
+    var pool = try Pool.init(.{ .count = 1, .slab_bytes = slab_bytes_min });
+    defer pool.deinit();
+
+    begin(&pool);
+    defer end();
+    const scratch = allocator(std.testing.allocator);
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    try list.append(scratch, 7);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        list.ensureTotalCapacityPrecise(scratch, 2 * @as(usize, slab_bytes_max)),
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        list.ensureTotalCapacityPrecise(scratch, slab_bytes_min + 1),
+    );
+    try std.testing.expectEqualSlices(u8, &.{7}, list.items);
+    try list.append(scratch, 8);
 }
