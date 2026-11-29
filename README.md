@@ -108,7 +108,7 @@ server, and it needs `DMOZDB_HOST=127.0.0.1`: without it, IPv6 resolution gives 
 |----------|---------------|
 | [docs/protocol.md](docs/protocol.md) | The binary protocol: wire format, every op, status and sub-status codes |
 | [docs/architecture.md](docs/architecture.md) | B+Tree, page cache, WAL, slug paths and repair, event loop, insert path, search, and the reasons behind the design |
-| [docs/operations.md](docs/operations.md) | Data files, monitoring, shutdown, backup and the Kubernetes deployment |
+| [docs/operations.md](docs/operations.md) | The runbook for the live site: what runs where, health checks, deploys, incident playbooks, capacity, backup and restore, known gaps |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to build, test and change the code |
 | [SECURITY.md](SECURITY.md) | The threat model and how to report a problem privately |
 | [CHANGELOG.md](CHANGELOG.md) | What changed, by version |
@@ -364,8 +364,8 @@ wire format, every op with its payload layout, and the status and sub-status cod
 
 The server keeps `store.dat`, `wal.bin`, `checkpoint.journal`, `snapshot.meta` and `derived.snap` in its data
 directory, shuts down with a final checkpoint, and has no online backup. The [operations guide](docs/operations.md)
-covers those files, the metrics to watch, graceful shutdown, backup, and the Kubernetes deployment that runs the live
-site.
+is the runbook for the live site: those files, health checks, deploys, incident playbooks, capacity, backup and
+restore, and the known gaps.
 
 ---
 
