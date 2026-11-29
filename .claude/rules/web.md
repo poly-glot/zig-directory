@@ -32,6 +32,15 @@ Five root pieces run around every route. Their reasons live here, not in the cod
 - DO: **List calls default to approved links.** The `list*` methods of `DmozClient` send `approved` unless the caller passes `status`, and admin, backfill and dashboard callers opt out with `"any"` or an explicit status. A new public list call is therefore safe by default.
 - DO: **Keep `PublicApp` as the app class.** Fresh decodes route params with `decodeURI` before any middleware runs, so `/category/%FF` throws a `URIError` out of `handler()`. `PublicApp` turns that into a 400 with the security headers. Reject a bad id or cursor with a 400 and its reason; never clamp or coerce it (`parseEntityId`, `pageSize` and `afterCursor` return `undefined` for that).
 
+## Server entry (`web/server-entry.ts`)
+
+`@fresh/plugin-vite` generates `_fresh/compiled-entry.js`, which calls `Deno.serve` and keeps no handle to the server, so the process died the moment SIGTERM arrived and every request in flight was cut. The image is compiled from `server-entry.ts` instead.
+
+- It serves the same `_fresh/server.js` on the same `PORT` and `HOSTNAME`, and on SIGTERM calls `server.shutdown()`: the listener closes, requests in flight finish, and the process exits 0. If one is still running after `DRAIN_DEADLINE_MS` (25 s) it exits 1. It logs `{"shutdown":"draining"}`, then `"drained"` or `"deadline"`.
+- The numbers belong together: 10 s preStop sleep, 25 s drain, 40 s `terminationGracePeriodSeconds` in `deployment/base/web.yaml`. Change one and check the sum.
+- The build is imported with `await import("./_fresh/server.js")`, not a static import, so `deno task check` passes on a checkout that has no build. The specifier is a literal, so `deno compile` and `deno install --entrypoint` still follow it.
+- NEVER: **Compile `_fresh/compiled-entry.js` again.** `deno task start` (`deno serve`) is for local use only and does not drain.
+
 ## Backend client (`web/lib/dmoz-client.ts`)
 
 The wire has no request id: dmozdb answers the frames on one connection strictly in order, one at a time, and each of its reactor threads owns the connections it accepted. One connection per pod therefore meant one backend request at a time per pod, and a 300 ms search held every page queued behind it.
