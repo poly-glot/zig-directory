@@ -109,13 +109,13 @@ Deno.test({
 
     for (let attempt = 0; attempt < failuresMax; attempt++) {
       assertEquals(
-        await statusOf(apiAuth, guess(attempt), "198.51.100.20"),
+        await statusOf(apiAuth, guess(attempt), "9.9.9.20"),
         401,
       );
     }
 
-    assertEquals(await statusOf(apiAuth, guess(99), "198.51.100.20"), 429);
-    assertEquals(await statusOf(apiAuth, guess(99), "198.51.100.21"), 401);
+    assertEquals(await statusOf(apiAuth, guess(99), "9.9.9.20"), 429);
+    assertEquals(await statusOf(apiAuth, guess(99), "9.9.9.21"), 401);
   },
 });
 

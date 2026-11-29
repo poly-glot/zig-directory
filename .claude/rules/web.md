@@ -181,6 +181,15 @@ Every request reaches a web pod with `X-Forwarded-For: 10.244.0.1`, the cluster'
 - DO: **Refund with the verdict.** `consumeAttempt` returns the counters it took in `verdict.consumed` and `refundAttempt(verdict)` gives back exactly those. Recomputing them from the clock put a refund issued after a window boundary into the new window, where it erased a failure.
 - DO: **Send `Retry-After` with every 429,** from `retryAfterHeader(verdict)`: the seconds until the refusing window ends.
 
+### Public addresses (`web/lib/ip-address.ts`)
+
+`isPublicIpAddress` decides two things: whether an address may key a limit, and whether a client metadata document's host may be fetched (`lib/cimd.ts`), where a wrong "public" is a request into the cluster.
+
+- It parses the address to bytes before it classifies, because the same address has many spellings: `::ffff:a00:1`, `::ffff:10.0.0.1`, `0:0:0:0:0:ffff:a00:1` and `::10.0.0.1` are all 10.0.0.1, and the earlier string tests passed three of them as public.
+- An IPv6 address in `::/96`, `::ffff:0:0/96` or `64:ff9b::/96` is judged by the IPv4 address in its last four bytes.
+- Not public: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 224/3 and above, the benchmark range 198.18/15, the documentation ranges 192.0.2/24, 198.51.100/24, 203.0.113/24 and 2001:db8::/32, `fc00::/7`, `fe80::/10`, `ff00::/8`, and anything `node:net` does not accept as an address.
+- DO: **Add a range to the tables and a row to `ip-address_test.ts`,** never a string test. Tests that need a public address use a real one such as 8.8.8.8; the documentation ranges are not public here.
+
 ### Counters
 
 Every action writes its site key, so that key is written by every pod at once. The first version read the count, added one and committed with a version check, retried five times and then reported "limit reached": 20 concurrent sign-ins to 20 different accounts got 15 refusals with `Retry-After: 600` while the site counter stood at 5 of 600.

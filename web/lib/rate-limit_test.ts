@@ -15,7 +15,7 @@ Deno.env.set("KV_PATH", ":memory:");
 
 const kvTest = { sanitizeResources: false };
 const NAT_GATEWAY = "10.244.0.1";
-const PUBLIC_ADDRESS = "203.0.113.9";
+const PUBLIC_ADDRESS = "8.8.4.4";
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const DAY_START = 20_000 * DAY_MS;
@@ -28,7 +28,7 @@ function keysOf(action: RateLimitedAction, address: string): string[] {
 }
 
 Deno.test("only a public address is informative", () => {
-  const informative = ["203.0.113.9", "8.8.8.8", "2001:4860:4860::8888"];
+  const informative = ["9.9.9.9", "8.8.8.8", "2001:4860:4860::8888"];
   const shared = [
     "10.244.0.1",
     "172.16.0.1",
@@ -42,6 +42,7 @@ Deno.test("only a public address is informative", () => {
     "fe80::1",
     "fd00::1",
     "::ffff:10.0.0.1",
+    "203.0.113.9",
     "unknown",
     "not-an-address:1",
     "",

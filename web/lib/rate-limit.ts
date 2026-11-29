@@ -1,4 +1,4 @@
-import { isPublicIpAddress } from "./cimd.ts";
+import { isPublicIpAddress } from "./ip-address.ts";
 import { getKv } from "./kv-users.ts";
 
 const MINUTE_MS = 60 * 1000;
