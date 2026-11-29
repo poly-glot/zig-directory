@@ -132,12 +132,20 @@ jobs:
     needs: [ci, tests]
     permissions:
       contents: write
+    # kubectl's kubeconfig shells out to `oci ce cluster generate-token` on
+    # every call, and that CLI reads only these variables, so they sit at job
+    # scope: this is the one job that runs kubectl, and it only runs on push.
     env:
       OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
       OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
       OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
       OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+      NAMESPACE: dmozdb
+      SHA: ${{ github.sha }}
+    # One deploy at a time, and a running one is never cancelled half way. The
+    # group alone does not order deploys (a newer commit whose tests finish
+    # first deploys first); the "superseded" step below does that.
     concurrency:
       cancel-in-progress: false
       group: deploy
@@ -146,10 +154,16 @@ jobs:
     # --cascade=orphan recreate); after that, push-to-main applies normally.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
+    # Worst case: 20 min for web and mcp with their undos, 40 for dmozdb and
+    # 21 for a smoke test that uses every retry.
+    timeout-minutes: 90
     name: Deploy
     steps:
       - name: Check out code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The superseded check and the tag-bump commit both need history.
+          fetch-depth: 0
 
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@77a733d79446dabe7bf0e58eb56197d33ce4dc58 # v1.5.0
@@ -157,10 +171,30 @@ jobs:
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
-      - name: Create namespace and image-pull secret
+      # Deploys are serialised but not ordered: if the web image already
+      # running was built from a descendant of this commit, a newer deploy got
+      # here first and applying this one would roll production backwards.
+      # Re-running the commit that is live is allowed.
+      - name: Skip when a newer commit is already deployed
+        id: order
         run: |
-          NAMESPACE="dmozdb"
+          LIVE_IMAGE="$(kubectl --namespace "$NAMESPACE" get deployment/web \
+            --output jsonpath='{.spec.template.spec.containers[0].image}' 2> /dev/null || true)"
+          LIVE_SHA="${LIVE_IMAGE##*:}"
+          LIVE_SHA="${LIVE_SHA%-web}"
 
+          SUPERSEDED=false
+          if [ "$LIVE_SHA" != "$SHA" ] \
+            && git cat-file -e "${LIVE_SHA}^{commit}" 2> /dev/null \
+            && git merge-base --is-ancestor "$SHA" "$LIVE_SHA"; then
+            SUPERSEDED=true
+            echo "::notice::${LIVE_SHA} is live and newer than ${SHA}; nothing to deploy"
+          fi
+          echo "superseded=$SUPERSEDED" >> "$GITHUB_OUTPUT"
+
+      - name: Create namespace and image-pull secret
+        if: steps.order.outputs.superseded != 'true'
+        run: |
           # Create the namespace and label it so the ClusterSecret operator
           # keeps the OCIR pull secret (ocirsecret) in sync here.
           kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
@@ -173,37 +207,152 @@ jobs:
             | jq 'del(.metadata.namespace,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.annotations,.metadata.ownerReferences)' \
             | kubectl apply --namespace="$NAMESPACE" -f - || true
 
-      - name: Deploy
+      # The new tags are written to the kustomization in the working tree only.
+      # They are committed to main by the last step, after the rollout and the
+      # smoke test, so main never names an image that failed to deploy. The
+      # revisions recorded here are where a failed web or mcp rollout goes back.
+      - name: Apply
+        id: apply
+        if: steps.order.outputs.superseded != 'true'
         env:
           REPO_PATH: ${{ needs.ci.outputs.REPO_PATH }}
           BACKEND_SHA: ${{ needs.ci.outputs.BACKEND_SHA }}
-          SHA: ${{ github.sha }}
         run: |
+          revision() {
+            kubectl --namespace "$NAMESPACE" get "deployment/$1" \
+              --output jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}' \
+              2> /dev/null || true
+          }
+          echo "web_revision=$(revision web)" >> "$GITHUB_OUTPUT"
+          echo "mcp_revision=$(revision mcp)" >> "$GITHUB_OUTPUT"
+
           cd deployment/overlays/main
-
           kustomize edit set image \
-            dmozdb-backend=$REPO_PATH:$BACKEND_SHA-backend \
-            dmozdb-web=$REPO_PATH:$SHA-web \
-            dmozdb-mcp=$REPO_PATH:$SHA-mcp
+            "dmozdb-backend=${REPO_PATH}:${BACKEND_SHA}-backend" \
+            "dmozdb-web=${REPO_PATH}:${SHA}-web" \
+            "dmozdb-mcp=${REPO_PATH}:${SHA}-mcp"
 
-          # Record the resolved tag back to the branch — best-effort only. A
-          # re-run of an already-deployed SHA produces no diff (empty commit
-          # would exit non-zero and, under `bash -e`, abort the step), and a
-          # protected branch would reject the push; neither must block the
-          # deploy. Stage only the kustomization so nothing else is swept in.
-          git config --global user.name "@poly-glot-bot"
-          git config --global user.email "poly-glot-bot@users.noreply.github.com"
-          git add kustomization.yaml
-          if ! git diff --cached --quiet; then
-            git commit -m "feat: Update deployment image tag to $SHA [skip ci]"
-            git push || echo "::warning::tag-bump push failed (branch protected?); continuing to apply"
-          fi
-
-          # The actual deploy — always runs regardless of the bookkeeping above.
           kubectl apply -k .
 
-      - name: Wait for the backend, web and mcp rollouts
+      # web and mcp first: neither waits for the backend (web readiness is the
+      # web process alone), so a bad image shows within minutes and is undone
+      # to the revision that was serving before the apply. Both are checked
+      # before the job fails, so one bad rollout does not leave the other
+      # unjudged.
+      - name: Wait for web and mcp, undoing a failed rollout
+        if: steps.order.outputs.superseded != 'true'
+        env:
+          WEB_REVISION: ${{ steps.apply.outputs.web_revision }}
+          MCP_REVISION: ${{ steps.apply.outputs.mcp_revision }}
         run: |
-          kubectl --namespace dmozdb rollout status statefulset/dmozdb --timeout=1200s
-          kubectl --namespace dmozdb rollout status deployment/web --timeout=300s
-          kubectl --namespace dmozdb rollout status deployment/mcp --timeout=300s
+          rolled_out() {
+            NAME="$1"
+            PREVIOUS="$2"
+            if kubectl --namespace "$NAMESPACE" rollout status "deployment/$NAME" --timeout=5m; then
+              return 0
+            fi
+
+            echo "::error::deployment/$NAME did not roll out"
+            kubectl --namespace "$NAMESPACE" get pods --selector "app=$NAME" --output wide || true
+
+            CURRENT="$(kubectl --namespace "$NAMESPACE" get "deployment/$NAME" \
+              --output jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}' || true)"
+            if [ -n "$PREVIOUS" ] && [ "$CURRENT" != "$PREVIOUS" ]; then
+              kubectl --namespace "$NAMESPACE" rollout undo "deployment/$NAME" --to-revision="$PREVIOUS"
+              kubectl --namespace "$NAMESPACE" rollout status "deployment/$NAME" --timeout=5m || true
+            fi
+            return 1
+          }
+
+          FAILED=0
+          rolled_out web "$WEB_REVISION" || FAILED=1
+          rolled_out mcp "$MCP_REVISION" || FAILED=1
+          exit "$FAILED"
+
+      # Returns at once when the backend tag did not change. A restart takes
+      # about a minute with a valid derived snapshot and up to fifteen without.
+      # The StatefulSet is never undone automatically: a new binary may have
+      # upgraded the store format on open, which the old binary cannot read,
+      # so going back is an operator decision (docs/operations.md).
+      - name: Wait for dmozdb
+        if: steps.order.outputs.superseded != 'true'
+        run: kubectl --namespace "$NAMESPACE" rollout status statefulset/dmozdb --timeout=40m
+
+      - name: Set up Deno
+        if: steps.order.outputs.superseded != 'true'
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: "2.9.7"
+
+      # Through the public URL, so the ingress is covered too. dmozdb opens its
+      # port before its indexes finish loading, hence the wait on
+      # /healthz/backend and the retries. The budgets are raised to the probe's
+      # own 10 s request timeout: here the question is "does every route
+      # answer", and latency is the search monitor's question.
+      - name: Smoke test
+        if: steps.order.outputs.superseded != 'true'
+        env:
+          BASE: https://directory.junaid.guru
+          BUDGET_CATEGORIES_MS: "10000"
+          BUDGET_CATEGORY_PAGE_MS: "10000"
+          BUDGET_HOME_PAGE_MS: "10000"
+          BUDGET_RANKED_MS: "10000"
+          BUDGET_TARGETED_MS: "10000"
+          PROBE_ROUNDS: "1"
+        run: |
+          curl --fail --silent --show-error --output /dev/null --max-time 10 \
+            --retry 30 --retry-delay 10 --retry-all-errors \
+            "${BASE}/healthz/backend"
+
+          for ATTEMPT in 1 2 3; do
+            if deno run --allow-net --allow-env --no-config web/scripts/search-probe.ts; then
+              exit 0
+            fi
+            echo "::warning::smoke test attempt ${ATTEMPT} failed"
+            sleep 30
+          done
+
+          echo "::error::smoke test failed; the new images are still running and main still names the previous ones"
+          exit 1
+
+      # Only now is the deploy recorded. main may have moved while the rollout
+      # ran, so the bump is redone on top of the current main rather than
+      # pushed from this commit. A re-run of a recorded SHA has no diff and
+      # commits nothing. A push that still fails after three tries fails the
+      # job: the cluster is ahead of main, and `kubectl apply -k` from a
+      # checkout would roll it back.
+      - name: Record the deployed image tags on main
+        if: steps.order.outputs.superseded != 'true'
+        env:
+          REPO_PATH: ${{ needs.ci.outputs.REPO_PATH }}
+          BACKEND_SHA: ${{ needs.ci.outputs.BACKEND_SHA }}
+        run: |
+          git config user.name "@poly-glot-bot"
+          git config user.email "poly-glot-bot@users.noreply.github.com"
+
+          for ATTEMPT in 1 2 3; do
+            git fetch origin main
+            git checkout --force --detach origin/main
+
+            (
+              cd deployment/overlays/main
+              kustomize edit set image \
+                "dmozdb-backend=${REPO_PATH}:${BACKEND_SHA}-backend" \
+                "dmozdb-web=${REPO_PATH}:${SHA}-web" \
+                "dmozdb-mcp=${REPO_PATH}:${SHA}-mcp"
+            )
+
+            git add deployment/overlays/main/kustomization.yaml
+            if git diff --cached --quiet; then
+              exit 0
+            fi
+
+            git commit -m "feat: Update deployment image tag to $SHA [skip ci]"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "::warning::tag-bump push attempt ${ATTEMPT} was rejected"
+          done
+
+          echo "::error::deployed ${SHA} but could not record it on main"
+          exit 1

@@ -59,8 +59,8 @@ The live deployment is `deployment/`, applied with kustomize.
 kubectl apply -k deployment/overlays/main
 ```
 
-`.github/workflows/cd.yaml` does this on every push to `main` or `master`, rewriting each
-image tag to the built commit SHA first. Three workloads come out of it: the
+`.github/workflows/cd.yaml` does this on every push to `main`, rewriting each
+image tag to the built commit SHA first (see [Deploys](#deploys)). Three workloads come out of it: the
 Zig backend (StatefulSet), the Deno/Fresh frontend (Deployment + HPA) and the
 MCP server (Deployment), behind one Traefik Ingress on
 `directory.junaid.guru`, with `/mcp` and `/.well-known/oauth-protected-resource`
@@ -108,8 +108,64 @@ namespace itself on every run.
 
 - **StatefulSet**: 10Gi persistent volume at `/var/lib/dmozdb`, 3Gi request, 5Gi limit RAM,
   250m-1500m CPU
-- **Frontend**: 2-4 replicas via HPA at 70% CPU, readiness gated on backend
-  reachability
+- **Frontend**: 2-4 replicas via HPA at 70% CPU; readiness is the web process
+  alone (see [Health endpoints](#health-endpoints)); a rollout adds one pod
+  before it removes one, a pod keeps serving for 10 s after it is told to stop,
+  and a PodDisruptionBudget keeps one pod through a node drain
+- **denokv**: one replica, pinned by image digest; change the digest on purpose
 - **MCP**: one replica deliberately; the transport is session-oriented with no
   shared session store, so a second would strand sessions that do not land back
   on their own pod
+
+### Deploys
+
+A push to `main` runs the tests (`ci.yaml`) and builds the images, then the deploy job. Deploy jobs run one at a
+time and a running one is never cancelled. The job does this, in order:
+
+1. Skips itself if the web image already running was built from a newer commit, so a slow run cannot roll
+   production backwards.
+2. Writes the new image tags into the kustomization in its working tree and runs `kubectl apply -k`. The web and
+   mcp tags change on every push. The backend tag is the last commit that touched the backend's inputs, so a
+   web-only merge does not restart dmozdb.
+3. Waits up to 5 minutes each for `deployment/web` and `deployment/mcp`. A rollout that fails is undone to the
+   revision that was serving before the apply, and the job fails.
+4. Waits up to 40 minutes for `statefulset/dmozdb`. This returns at once when the backend tag did not change.
+5. Smoke-tests the public site: waits for `/healthz/backend`, then runs `web/scripts/search-probe.ts` with the
+   latency budgets raised, so it fails only on a response that is not 2xx or takes over 10 s.
+6. Commits the image tags to `main` with `[skip ci]`. `main` therefore names the last deploy that passed every
+   step above, not the last one attempted.
+
+A red deploy job at step 4 or 5 leaves the new images running and `main` unchanged. Nothing is undone for you at
+that point; read the job log and decide.
+
+To roll the frontend or the MCP server back by hand:
+
+```bash
+kubectl -n dmozdb rollout undo deployment/web
+kubectl -n dmozdb rollout undo deployment/mcp
+kubectl -n dmozdb rollout status deployment/web
+```
+
+The next push to `main` applies its own tags again, so revert or fix the commit as well.
+
+The backend is never rolled back automatically. A new `dmozdb` may upgrade the store format when it opens
+`store.dat`, and that upgrade is one-way: an older binary cannot open the upgraded store. Before going back to an
+older backend image, check whether the release you are leaving changed the store format. If it did, the old
+binary needs a store from before the upgrade, not just the old image.
+
+### Health endpoints
+
+Both are served by the frontend.
+
+| Path               | Answers for                                   | Used by                                                  |
+|--------------------|-----------------------------------------------|----------------------------------------------------------|
+| `/healthz`         | The web process only; it never calls dmozdb   | The web startup and readiness probes                     |
+| `/healthz/backend` | One root-category read from dmozdb within 2 s, on a connection of its own; `503` when that fails | The deploy smoke test and the search monitor |
+
+The probes use `/healthz` so that a dmozdb restart does not take the web pods out of the ingress or crash-loop new
+ones; pages show "directory service unavailable" until the backend is back. `/healthz/backend` turning `200` means
+dmozdb answers reads. Its search indexes may still be loading for a while after that.
+
+`.github/workflows/search-monitor.yaml` probes the live site twice an hour: the fixed search queries, `/`,
+`/category/arts` and `/healthz/backend`. A failing run opens the issue "Search monitor failing", or comments on it
+if it is already open. The first passing run comments and closes it.
