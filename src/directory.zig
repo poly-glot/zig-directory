@@ -210,6 +210,10 @@ pub const Directory = struct {
     facts: facts_index.FactsIndex,
     facts_loader: ?std.Thread,
     derived_restored: @import("derived_snapshot.zig").Restored,
+    // What `derived.snap` on disk holds, as this process last restored or wrote it; null while
+    // it has done neither. Written by `recover`, then only by the checkpointer, then by
+    // `shutdown` once that worker has stopped, so it needs no lock.
+    derived_snapshot_written: ?@import("derived_snapshot.zig").Written,
     checkpoint_last_s: i64,
 
     next_category_id: std.atomic.Value(u64),
@@ -536,6 +540,7 @@ pub const Directory = struct {
             .facts = .{},
             .facts_loader = null,
             .derived_restored = .{},
+            .derived_snapshot_written = null,
             .checkpoint_last_s = 0,
             .next_category_id = std.atomic.Value(u64).init(store.counter("next_category_id").*),
             .next_link_id = std.atomic.Value(u64).init(store.counter("next_link_id").*),
@@ -872,12 +877,26 @@ pub const Directory = struct {
         const seq = try self.checkpoint();
         self.checkpoint_last_s = now;
         assert(self.store.header.seq == seq);
-        @import("derived_snapshot.zig").write(self, seq) catch |err| {
-            log.warn(
-                "derived snapshot not written: {} — the next boot scans the store",
-                .{err},
-            );
+        self.write_derived_snapshot(seq);
+    }
+
+    // The snapshot follows a checkpoint only when it would differ from the file on disk: an
+    // idle store checkpoints at the same sequence every interval, and writing the same file
+    // again costs the page cache what the store's own pages need (`derived_snapshot.unchanged`).
+    fn write_derived_snapshot(self: *Directory, seq: u64) void {
+        const snapshot = @import("derived_snapshot.zig");
+        assert(self.recovered);
+        assert(self.store.header.seq == seq);
+        if (snapshot.unchanged(self.derived_snapshot_written, snapshot.pending(self, seq))) {
+            log.info("derived snapshot skipped at seq {d}: unchanged since it was written", .{seq});
+            return;
+        }
+        const written = snapshot.write(self, seq) catch |err| {
+            log.warn("derived snapshot not written: {} — the next boot scans the store", .{err});
+            return;
         };
+        assert(written.seq == seq);
+        self.derived_snapshot_written = written;
     }
 
     fn flush_tick(context: *anyopaque) anyerror!void {
@@ -1020,12 +1039,7 @@ pub const Directory = struct {
 
         if (persist) {
             if (self.checkpoint()) |seq| {
-                @import("derived_snapshot.zig").write(self, seq) catch |err| {
-                    log.warn(
-                        "derived snapshot not written on shutdown: {} — the next boot scans",
-                        .{err},
-                    );
-                };
+                self.write_derived_snapshot(seq);
             } else |err| {
                 log.err(
                     "checkpoint on shutdown failed: {} — recovery will replay on next boot",
@@ -1462,6 +1476,74 @@ test "derived snapshot: restored on reopen and caught up by the WAL tail after a
         try std.testing.expect(directory.facts.links.contains(links[1]));
         try std.testing.expect(directory.url_bloom.mayContain("http://three.tripod.com/"));
     }
+}
+
+fn snapshot_file_exists(temporary_directory: *std.testing.TmpDir) bool {
+    temporary_directory.dir.access(std.testing.io, derived_snapshot.file_name, .{}) catch {
+        return false;
+    };
+    return true;
+}
+
+// Goal: a checkpoint that changed nothing does not write the snapshot again, whether the file
+// on disk was written by this process or restored by it, and a change of sequence or of the
+// ready sections does. Method: the file is deleted before every attempt, so its presence
+// afterwards says a write ran. First boot: only the facts index is ready, write, skip; the
+// other indexes become ready, write, skip; a link is added, write. Second boot restores that
+// file and skips, at the timer's checkpoint and at the clean shutdown that ends the block.
+test "derived snapshot: skipped while the sequence and the ready sections are unchanged" {
+    const allocator = std.testing.allocator;
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const ops = @import("operations/operations.zig");
+
+    var links: [2]u64 = undefined;
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expectEqual(null, directory.derived_snapshot_written);
+        const arts = try seed_two_links(directory, &links);
+        try ops.load_facts_index(directory);
+
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(snapshot_file_exists(&temporary_directory));
+        try std.testing.expect(!directory.derived_snapshot_written.?.sections.url_bloom);
+        try temporary_directory.dir.deleteFile(std.testing.io, derived_snapshot.file_name);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+
+        try ops.load_vector_index(directory);
+        try ops.load_category_vector_index(directory);
+        try ops.seed_url_bloom(directory, .full_speed);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(snapshot_file_exists(&temporary_directory));
+        try std.testing.expect(directory.derived_snapshot_written.?.sections.url_bloom);
+        try temporary_directory.dir.deleteFile(std.testing.io, derived_snapshot.file_name);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+
+        _ = try link_operations.create_link(
+            directory,
+            arts,
+            .{ .url = "http://three.tripod.com/", .title = "Three", .description = "" },
+        );
+    }
+    try std.testing.expect(snapshot_file_exists(&temporary_directory));
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expect(directory.derived_restored.link_vectors);
+        const restored = directory.derived_snapshot_written.?;
+        try std.testing.expect(restored.complete_at(directory.store.header.seq));
+        directory.start_background_threads();
+
+        try temporary_directory.dir.deleteFile(std.testing.io, derived_snapshot.file_name);
+        directory.write_derived_snapshot(try directory.checkpoint());
+        try std.testing.expect(!snapshot_file_exists(&temporary_directory));
+    }
+    try std.testing.expect(!snapshot_file_exists(&temporary_directory));
 }
 
 // Goal: a snapshot from an older checkpoint is never restored. Method: shut down cleanly so a

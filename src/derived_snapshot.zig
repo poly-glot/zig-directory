@@ -105,6 +105,50 @@ pub const Restored = struct {
     }
 };
 
+/// What a snapshot file says about itself in its header: the checkpoint it was taken at, the
+/// store counts it is bound to and the sections it carries. `Directory` keeps the one for the
+/// file on disk, so a checkpoint that changed none of it does not write the file again.
+pub const Written = struct {
+    seq: u64,
+    links_by_id_count: u64,
+    categories_by_id_count: u64,
+    sections: Restored,
+
+    /// Whether the file holds every index at `seq`, so a boot at that sequence scans nothing.
+    pub fn complete_at(self: Written, seq: u64) bool {
+        assert(self.sections.count() <= section_order.len);
+        if (self.seq != seq) return false;
+        return self.sections.count() == section_order.len;
+    }
+};
+
+/// What a snapshot written now, after the checkpoint at `seq`, would say about itself.
+pub fn pending(directory: *Directory, seq: u64) Written {
+    assert(directory.config.data_dir.len > 0);
+    const binding = store_binding(directory);
+    const now = Written{
+        .seq = seq,
+        .links_by_id_count = binding.links_by_id_count,
+        .categories_by_id_count = binding.categories_by_id_count,
+        .sections = ready_sections(directory),
+    };
+    assert(now.sections.count() <= section_order.len);
+    return now;
+}
+
+/// Whether the file on disk already is the snapshot `now` describes. The indexes change only
+/// when a WAL entry is applied or a loader finishes, so an equal sequence and an equal set of
+/// ready sections mean equal contents; the counts are compared as well because a boot refuses
+/// a file whose counts differ from the superblock's. Measured on production on 2026-11-29: an
+/// idle hour rewrote the same 1.17 GB at sequence 3838034 in 50 s, every hour, through a page
+/// cache that had 520 MiB for the store's own pages.
+pub fn unchanged(on_disk: ?Written, now: Written) bool {
+    const last = on_disk orelse return false;
+    assert(last.sections.count() <= section_order.len);
+    assert(now.sections.count() <= section_order.len);
+    return std.meta.eql(last, now);
+}
+
 /// Every payload byte of a section passes through here, so the trailer's CRC covers exactly
 /// the bytes the reader hashes back.
 pub const SectionWriter = struct {
@@ -186,7 +230,7 @@ pub const SectionReader = struct {
 /// Writes the snapshot for every index that is ready, stamped with `seq`, the sequence the
 /// checkpoint just made durable. The temporary file is renamed over the old snapshot only once
 /// it is complete and synced, so a crash mid-write leaves the previous snapshot in place.
-pub fn write(directory: *Directory, seq: u64) !void {
+pub fn write(directory: *Directory, seq: u64) !Written {
     const io = directory.io;
     const started = std.Io.Clock.awake.now(io);
     var temporary_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -199,10 +243,12 @@ pub fn write(directory: *Directory, seq: u64) !void {
     const final_path = try path_in(directory.config.data_dir, file_name, &final_buffer);
     assert(temporary_path.len > final_path.len);
 
-    const ready = ready_sections(directory);
+    const written = pending(directory, seq);
+    assert(written.seq == seq);
+    const ready = written.sections;
     const file = try std.Io.Dir.cwd().createFile(io, temporary_path, .{ .truncate = true });
     errdefer std.Io.Dir.cwd().deleteFile(io, temporary_path) catch {};
-    try write_file(directory, file, seq, ready);
+    try write_file(directory, file, &written);
     try std.Io.Dir.cwd().rename(temporary_path, std.Io.Dir.cwd(), final_path, io);
     zigstore.snapshot.fsyncDir(directory.config.data_dir);
     assert(ready.count() <= section_order.len);
@@ -218,6 +264,7 @@ pub fn write(directory: *Directory, seq: u64) !void {
             started.untilNow(io, .awake).toMilliseconds(),
         },
     );
+    return written;
 }
 
 fn ready_sections(directory: *Directory) Restored {
@@ -232,23 +279,23 @@ fn ready_sections(directory: *Directory) Restored {
     return ready;
 }
 
-fn write_file(directory: *Directory, file: std.Io.File, seq: u64, ready: Restored) !void {
+fn write_file(directory: *Directory, file: std.Io.File, identity: *const Written) !void {
     const io = directory.io;
+    const ready = identity.sections;
     defer file.close(io);
     var buffer: [stream_buffer_bytes]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
     const writer = &file_writer.interface;
 
-    const binding = store_binding(directory);
     const header = Header{
         .magic = magic,
         .version = format_version,
         .store_format = Store.schema_def.format_version,
-        .seq = seq,
+        .seq = identity.seq,
         .model_hash = directory.link_vector_index.codebooks.hash,
         .section_count = ready.count(),
-        .links_by_id_count = binding.links_by_id_count,
-        .categories_by_id_count = binding.categories_by_id_count,
+        .links_by_id_count = identity.links_by_id_count,
+        .categories_by_id_count = identity.categories_by_id_count,
         .reserved = @splat(0),
     };
     assert(header.section_count <= section_order.len);
@@ -325,6 +372,11 @@ pub fn restore(directory: *Directory) Restored {
         );
     };
     assert(restored.count() <= section_order.len);
+    // A section restores only after the header matched this store, so the file on disk is a
+    // snapshot at the superblock's sequence holding at least these sections.
+    if (restored.count() > 0) {
+        directory.derived_snapshot_written = written_by_restore(directory, restored);
+    }
     log.info(
         "derived snapshot restored at seq {d}: facts={} url_bloom={} category_vectors={} " ++
             "link_vectors={} in {d} ms",
@@ -338,6 +390,18 @@ pub fn restore(directory: *Directory) Restored {
         },
     );
     return restored;
+}
+
+fn written_by_restore(directory: *Directory, restored: Restored) Written {
+    assert(restored.count() > 0);
+    assert(directory.derived_snapshot_written == null);
+    const binding = store_binding(directory);
+    return .{
+        .seq = directory.store.header.seq,
+        .links_by_id_count = binding.links_by_id_count,
+        .categories_by_id_count = binding.categories_by_id_count,
+        .sections = restored,
+    };
 }
 
 fn read_file(directory: *Directory, file: std.Io.File, restored: *Restored) !void {
@@ -605,7 +669,7 @@ test "derived snapshot from another store at the same sequence is not restored" 
         );
         try operations.load_facts_index(directory);
         _ = try directory.checkpoint();
-        try write(directory, 0);
+        _ = try write(directory, 0);
     }
     for ([_][]const u8{ "store.dat", "wal.bin", "snapshot.meta" }) |name| {
         temporary_directory.dir.deleteFile(testing.io, name) catch |err| switch (err) {
