@@ -313,13 +313,23 @@ Measured with `k6/stress.js`, which requests the home page, 21 fixed category pa
 | Before | 50 | about 10 | 8.4 s | |
 | After | 100 | 120 | 109 ms | none; the HPA went from 2 to 4 pods |
 
-Those are popular, cacheable URLs. The long tail is different: each uncached category page costs backend reads
-from a 24 MB/s disk, p95 around 0.5 s with occasional 1 to 3 s. A crawler walking the whole tree is long-tail load.
+Those are popular, cacheable URLs. The long tail is different: every request is a different category page, the web
+cache cannot help, and each page costs the backend its reads plus a scan for related categories. Measured on
+2026-11-29 with 6,000 random category paths, two minutes per step, no failures and no restarts:
+
+| Users | Requests/s | p95 | Backend CPU |
+|-------|-----------|-----|-------------|
+| 20 | 23 | 0.31 s | 0.75 of 1.5 cores |
+| 50 | 46 | 0.92 s | 1.17 |
+| 100 | 63 | 1.9 s | 1.37 |
+
+So the worst case holds about 45 requests a second under a one second p95, and it is the backend's CPU limit that
+ends it. A crawler walking the whole tree is long-tail load.
 
 | Tier | What limits it |
 |------|----------------|
 | web | CPU for rendering. 4 pods is the ceiling the cluster can fit |
-| dmozdb | Disk throughput (about 24 MB/s) for anything not already cached; one replica; 1500m CPU |
+| dmozdb | 1500m CPU once the page cache is warm; disk throughput (about 24 MB/s) while it is cold; one replica |
 | denokv | Not measured. Only signed-in traffic and the limiters touch it |
 | Cluster | Shared nodes that run near full on memory |
 
