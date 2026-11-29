@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .zigstore = .{
-            .url = "https://github.com/poly-glot/zigstore/archive/refs/tags/v4.0.0.tar.gz",
-            .hash = "zigstore-4.0.0-Lu5Gj0xRCgDi9d4sWcmPIF5nOsUVwOs_MG2xGAtJj0hG",
+            .url = "https://github.com/poly-glot/zigstore/archive/refs/tags/v4.0.1.tar.gz",
+            .hash = "zigstore-4.0.1-Lu5Gjx10CgBFmmLlmdE5k9to15180GcdIQEPN30x0WCb",
         },
     },
     .paths = .{

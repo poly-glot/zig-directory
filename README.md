@@ -146,7 +146,7 @@ server, and it needs `DMOZDB_HOST=127.0.0.1`: without it, IPv6 resolution gives 
 
 ### Engine
 
-`dmozdb` is built on **zigstore** (`github.com/poly-glot/zigstore`, pinned in `build.zig.zon`, currently `v4.0.0`). The
+`dmozdb` is built on **zigstore** (`github.com/poly-glot/zigstore`, pinned in `build.zig.zon`, currently `v4.0.1`). The
 library owns the generic machinery:
 
 | zigstore module                      | Responsibility                                                            |
