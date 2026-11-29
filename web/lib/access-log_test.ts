@@ -146,6 +146,18 @@ Deno.test("health checks and static assets are not logged or timed", async () =>
   }
 });
 
+Deno.test("only the exact health path is unlogged, so /healthz/backend is logged", async () => {
+  const app = new App<State>().use(accessLog)
+    .get("/healthz/backend", () => new Response("ok"));
+
+  const { lines } = await captured(
+    app,
+    new Request("http://dmoz.test/healthz/backend"),
+  );
+
+  assertEquals(lines.map((line) => line.path), ["/healthz/backend"]);
+});
+
 Deno.test("a throwing route is logged as a 500 and the error is rethrown", async () => {
   const boom = new Error("boom");
   const lines: LogLine[] = [];

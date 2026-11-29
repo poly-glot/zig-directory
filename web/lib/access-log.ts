@@ -6,7 +6,7 @@ const PATH_MAX_CHARS = 200;
 const USER_AGENT_MAX_CHARS = 120;
 const FORWARDED_FOR_MAX_CHARS = 120;
 const UNLOGGED_PATH =
-  /^\/(healthz|_fresh\/|assets\/)|\.(css|js|map|ico|svg|png|jpe?g|webp|avif|woff2?)$/;
+  /^\/(healthz$|_fresh\/|assets\/)|\.(css|js|map|ico|svg|png|jpe?g|webp|avif|woff2?)$/;
 
 interface AccessEntry {
   request: Request;

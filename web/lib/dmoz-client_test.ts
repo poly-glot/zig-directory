@@ -71,6 +71,12 @@ function after<T>(ms: number, value: T): Promise<T> {
   return new Promise((resolve) => setTimeout(() => resolve(value), ms));
 }
 
+function connectIgnoringAbort(
+  options: Deno.ConnectOptions,
+): Promise<Deno.TcpConn> {
+  return Deno.connect({ hostname: options.hostname, port: options.port });
+}
+
 function framesPerConnection(frames: FakeFrame[]): number[] {
   const counts = new Map<number, number>();
   for (const frame of frames) {
@@ -163,7 +169,7 @@ Deno.test("a request that timed out before its turn is never written", async () 
   const backend = startFakeBackend(pingOnly);
   const slowConnect: BackendConnect = async (options) => {
     await after(300, undefined);
-    return await Deno.connect(options);
+    return await connectIgnoringAbort(options);
   };
   const client = new DmozClient("127.0.0.1", backend.port, SHORT_TIMEOUT_MS, {
     poolSize: 1,
@@ -277,7 +283,7 @@ function countingCloses(delayMs: number) {
   const sockets = { opened: 0, closed: 0 };
   const connect: BackendConnect = async (options) => {
     await after(delayMs, undefined);
-    const conn = await Deno.connect(options);
+    const conn = await connectIgnoringAbort(options);
     sockets.opened += 1;
 
     return {
@@ -329,6 +335,215 @@ Deno.test("a connect that lands after its request timed out has its socket close
     assertEquals(sockets, { opened: 1, closed: 1 });
     assertEquals(backend.frames.length, 0);
   } finally {
+    await backend.close();
+  }
+});
+
+Deno.test("a connect that never completes stops blocking the lane once its request times out", async () => {
+  const backend = startFakeBackend(pingOnly);
+  let connects = 0;
+  const blackholedOnce: BackendConnect = (options) => {
+    connects += 1;
+    if (connects === 1) return new Promise(() => {});
+    return connectIgnoringAbort(options);
+  };
+  const client = new DmozClient("127.0.0.1", backend.port, SHORT_TIMEOUT_MS, {
+    poolSize: 1,
+    connect: blackholedOnce,
+  });
+  try {
+    await withSilencedResetLog(() =>
+      assertRejects(() => client.ping(), Error, "timed out")
+    );
+
+    await client.ping();
+    assertEquals(connects, 2);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("the real connect is abandoned through its abort signal", async () => {
+  let signal: AbortSignal | undefined;
+  const recording: BackendConnect = (options) => {
+    signal = options.signal;
+    return new Promise(() => {});
+  };
+  const client = new DmozClient("127.0.0.1", 1, SHORT_TIMEOUT_MS, {
+    poolSize: 1,
+    connect: recording,
+  });
+
+  await withSilencedResetLog(() =>
+    assertRejects(() => client.ping(), Error, "timed out")
+  );
+
+  assertEquals(signal?.aborted, true);
+});
+
+function scriptedSocket(log: string[], id: number) {
+  let closed = false;
+  let wake = Promise.withResolvers<void>();
+  const inbox: Array<Uint8Array | null> = [];
+  const deliver = (bytes: Uint8Array | null) => {
+    inbox.push(bytes);
+    wake.resolve();
+  };
+
+  return {
+    hangUp: () => deliver(null),
+    async read(buffer: Uint8Array): Promise<number | null> {
+      while (inbox.length === 0) {
+        await wake.promise;
+        wake = Promise.withResolvers();
+      }
+      const bytes = inbox.shift() ?? null;
+      if (bytes === null) return null;
+
+      buffer.set(bytes);
+      return bytes.length;
+    },
+    write(frame: Uint8Array): Promise<number> {
+      if (closed) {
+        return Promise.reject(new Deno.errors.BadResource("Bad resource ID"));
+      }
+      const op = frame[4];
+      const payload = op === Op.Stats
+        ? new Uint8Array(48).fill(7)
+        : new Uint8Array(0);
+
+      log.push(`socket ${id} got op ${op}`);
+      setTimeout(() => deliver(responseFrame(op, payload)), 5);
+      return Promise.resolve(frame.length);
+    },
+    close() {
+      closed = true;
+      deliver(null);
+    },
+  };
+}
+
+Deno.test("a request racing a server hang-up is retried and never takes the next request's response", async () => {
+  const log: string[] = [];
+  const sockets: ReturnType<typeof scriptedSocket>[] = [];
+  const client = new DmozClient("fake", 1, 1_000, {
+    poolSize: 1,
+    connect: () => {
+      const socket = scriptedSocket(log, sockets.length + 1);
+      sockets.push(socket);
+      return Promise.resolve(socket);
+    },
+  });
+  try {
+    await client.ping();
+    await after(20, undefined);
+    log.length = 0;
+
+    const go = Promise.withResolvers<void>();
+    const racing = go.promise.then(() => client.ping());
+    go.resolve();
+    sockets[0].hangUp();
+
+    await after(20, undefined);
+    const stats = await client.stats();
+    await racing;
+
+    assertEquals(stats.categoryCount, Number(0x0707070707070707n));
+    assertEquals(log, [
+      `socket 2 got op ${Op.Ping}`,
+      `socket 2 got op ${Op.Stats}`,
+    ]);
+  } finally {
+    client.close();
+  }
+});
+
+Deno.test("a response whose op is not the awaited one resets the lane instead of resolving", async () => {
+  const backend = startFakeBackend((frame) =>
+    responseFrame(frame.connection === 1 ? Op.Stats : frame.op)
+  );
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 1,
+  });
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (line: string) => logged.push(line);
+  try {
+    await assertRejects(() => client.ping(), Error, "connection lost");
+
+    assertEquals(logged.length, 1);
+    assertEquals(
+      JSON.parse(logged[0]).reason,
+      "response op mismatch: awaited ping, got stats",
+    );
+    assertEquals(backend.frames.length, 1);
+
+    await client.ping();
+    assertEquals(backend.connectionCount(), 2);
+  } finally {
+    console.error = originalError;
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a read queued behind a timeout is retried on another lane that is not stuck", async () => {
+  let answeredOnSecond = 0;
+  const backend = startFakeBackend((frame) => {
+    if (frame.connection === 1) return undefined;
+
+    answeredOnSecond += 1;
+    return after(answeredOnSecond === 1 ? 250 : 0, pingOnly(frame));
+  });
+  const client = new DmozClient("127.0.0.1", backend.port, 400, {
+    poolSize: 2,
+  });
+  try {
+    await withSilencedResetLog(async () => {
+      const hung = assertRejects(() => client.ping(), Error, "timed out");
+      const other = client.ping();
+      await after(150, undefined);
+      const queued = client.ping();
+
+      await hung;
+      await queued;
+      await other;
+    });
+
+    assertEquals(backend.connectionCount(), 2);
+    assertEquals(
+      backend.frames.map((frame) => frame.connection),
+      [1, 2, 1, 2],
+    );
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a read queued behind a timeout fails when no other lane can take it", async () => {
+  const backend = startFakeBackend(() => undefined);
+  const client = new DmozClient("127.0.0.1", backend.port, 200, {
+    poolSize: 1,
+  });
+  try {
+    await withSilencedResetLog(async () => {
+      const hung = assertRejects(() => client.ping(), Error, "timed out");
+      const queued = assertRejects(
+        () => client.ping(),
+        Error,
+        "connection lost",
+      );
+
+      await hung;
+      await queued;
+    });
+
+    assertEquals(backend.connectionCount(), 1);
+    assertEquals(backend.frames.length, 2);
+  } finally {
+    client.close();
     await backend.close();
   }
 });

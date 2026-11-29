@@ -529,8 +529,10 @@ export function isBackendBusy(e: unknown): e is DmozError {
   return e instanceof DmozError && e.status === BACKEND_BUSY_STATUS;
 }
 
+type LaneRetry = "never" | "same lane" | "other lane";
+
 class LaneLostError extends Error {
-  constructor(message: string, public readonly retryable: boolean) {
+  constructor(message: string, public readonly retry: LaneRetry) {
     super(message);
     this.name = "LaneLostError";
   }
@@ -549,6 +551,7 @@ export interface DmozClientOptions {
 }
 
 interface LaneRequest {
+  op: number;
   enqueuedAt: number;
   settled: boolean;
   resolve(response: RawResponse): void;
@@ -590,7 +593,7 @@ function closeQuietly(conn: LaneConn): void {
 
 class Lane {
   private conn: LaneConn | null = null;
-  private epoch = 0;
+  private connecting: AbortController | null = null;
   private unsettled = new Set<LaneRequest>();
   private awaiting: LaneRequest[] = [];
   private unsent = new Set<LaneRequest>();
@@ -629,6 +632,7 @@ class Lane {
     };
 
     const request: LaneRequest = {
+      op,
       enqueuedAt,
       settled: false,
       resolve: (response) => {
@@ -648,7 +652,7 @@ class Lane {
       const reason = `${opName(op)} timed out after ${elapsedMs}ms`;
 
       request.reject(new Error(`dmozdb ${reason}`));
-      this.reset(reason);
+      this.reset(reason, "other lane");
     }, timeoutMs);
 
     this.unsettled.add(request);
@@ -665,9 +669,9 @@ class Lane {
     const unsent = [...this.unsent];
     this.unsent.clear();
 
-    this.drop(false);
+    this.drop("never");
     for (const request of unsent) {
-      request.reject(new LaneLostError("connection lost", false));
+      request.reject(new LaneLostError("connection lost", "never"));
     }
   }
 
@@ -681,16 +685,15 @@ class Lane {
     try {
       conn = await this.connected();
     } catch (e) {
-      const { hostname, port } = this.address;
-      request.reject(
-        new LaneLostError(
-          `Failed to connect to dmozdb at ${hostname}:${port}: ${e}`,
-          true,
-        ),
-      );
+      request.reject(this.connectFailure(e));
       return false;
     }
     if (request.settled) return false;
+
+    if (this.conn !== conn) {
+      request.reject(new LaneLostError("connection lost", "same lane"));
+      return false;
+    }
 
     this.unsent.delete(request);
     this.awaiting.push(request);
@@ -698,28 +701,61 @@ class Lane {
       await writeFrame(conn, frame);
       return true;
     } catch (e) {
-      if (this.conn === conn) this.reset(`write failed: ${e}`);
+      this.writeFailed(request, conn, e);
       return false;
     }
+  }
+
+  private writeFailed(request: LaneRequest, conn: LaneConn, e: unknown): void {
+    if (this.conn === conn) {
+      this.reset(`write failed: ${e}`, "same lane");
+      return;
+    }
+
+    const position = this.awaiting.indexOf(request);
+    if (position !== -1) this.awaiting.splice(position, 1);
+    request.reject(new LaneLostError("connection lost", "same lane"));
+  }
+
+  private connectFailure(e: unknown): LaneLostError {
+    if (e instanceof LaneLostError) return e;
+
+    const { hostname, port } = this.address;
+    return new LaneLostError(
+      `Failed to connect to dmozdb at ${hostname}:${port}: ${e}`,
+      "same lane",
+    );
   }
 
   private async connected(): Promise<LaneConn> {
     if (this.conn) return this.conn;
 
-    const epoch = this.epoch;
-    const conn = await this.connect(this.address);
-    if (epoch !== this.epoch) {
-      closeQuietly(conn);
-      throw new Error("lane was reset while connecting");
-    }
+    const abort = new AbortController();
+    const abandoned = new Promise<never>((_resolve, reject) => {
+      abort.signal.addEventListener(
+        "abort",
+        () => reject(abort.signal.reason),
+        { once: true },
+      );
+    });
+    const pending = this.connect({ ...this.address, signal: abort.signal });
 
-    this.conn = conn;
-    this.readLoop(conn);
-    return conn;
+    this.connecting = abort;
+    try {
+      const conn = await Promise.race([pending, abandoned]);
+      this.conn = conn;
+      this.readLoop(conn);
+      return conn;
+    } catch (e) {
+      pending.then(closeQuietly, () => undefined);
+      throw e;
+    } finally {
+      this.connecting = null;
+    }
   }
 
-  private drop(retryable: boolean): number {
-    this.epoch += 1;
+  private drop(retry: LaneRetry): number {
+    this.connecting?.abort(new LaneLostError("connection lost", retry));
 
     const conn = this.conn;
     this.conn = null;
@@ -733,14 +769,14 @@ class Lane {
     dropped.forEach((request, position) => {
       const untouched = position > 0 || !responseStarted;
       request.reject(
-        new LaneLostError("connection lost", retryable && untouched),
+        new LaneLostError("connection lost", untouched ? retry : "never"),
       );
     });
     return rejected;
   }
 
-  private reset(reason: string): void {
-    const rejected = this.drop(true);
+  private reset(reason: string, retry: LaneRetry): void {
+    const rejected = this.drop(retry);
     console.error(
       JSON.stringify({ dmozLaneReset: this.index, reason, rejected }),
     );
@@ -753,7 +789,7 @@ class Lane {
       try {
         n = await conn.read(buf);
       } catch (e) {
-        if (this.conn === conn) this.reset(`read failed: ${e}`);
+        if (this.conn === conn) this.reset(`read failed: ${e}`, "same lane");
         return;
       }
       if (this.conn !== conn) return;
@@ -772,10 +808,10 @@ class Lane {
   private serverClosed(): void {
     const idle = this.awaiting.length === 0 && this.readBuffer.length === 0;
     if (idle) {
-      this.drop(false);
+      this.drop("never");
       return;
     }
-    this.reset("closed by server");
+    this.reset("closed by server", "same lane");
   }
 
   private drainFrames() {
@@ -799,6 +835,18 @@ class Lane {
       //   6     sub_status   ← refines status; 0 on success
       //   7     reserved     ← always 0; future use
       //   8..10 count
+      const responseOp = dv.getUint8(4);
+      const expected = this.awaiting[0];
+      if (expected && expected.op !== responseOp) {
+        this.reset(
+          `response op mismatch: awaited ${opName(expected.op)}, got ${
+            opName(responseOp)
+          }`,
+          "same lane",
+        );
+        return;
+      }
+
       const status = dv.getUint8(5);
       const subStatus = dv.getUint8(6);
       // dv.getUint8(7) is reserved — always 0; not surfaced.
@@ -888,33 +936,49 @@ export class DmozClient {
       return await lane.send(op, frame, this.requestTimeoutMs, timing);
     } catch (e) {
       const remainingMs = deadline - performance.now();
-      const retryable = e instanceof LaneLostError && e.retryable &&
-        READ_ONLY_OPS.has(op) && remainingMs > 0;
-      if (!retryable) throw e;
+      const retryLane = remainingMs > 0 ? this.retryLane(e, op, lane) : null;
+      if (!retryLane) throw e;
 
-      return await lane.send(op, frame, remainingMs, timing);
+      return await retryLane.send(op, frame, remainingMs, timing);
     }
   }
 
-  private leastBusyLane(): Lane {
+  private retryLane(e: unknown, op: number, lost: Lane): Lane | null {
+    if (!(e instanceof LaneLostError)) return null;
+    if (!READ_ONLY_OPS.has(op)) return null;
+
+    if (e.retry === "same lane") return lost;
+    if (e.retry === "other lane") return this.leastBusyUnstuckLane(lost);
+    return null;
+  }
+
+  private leastBusyUnstuckLane(excluded?: Lane): Lane | null {
     const cutoff = performance.now() - this.busyAfterMs;
-    let least: Lane | undefined;
-    let leastStuck: Lane | undefined;
+    let least: Lane | null = null;
 
     for (const lane of this.lanes) {
+      if (lane === excluded) continue;
       if (lane.inFlight >= LANE_IN_FLIGHT_MAX) continue;
+      if (lane.stuckSince(cutoff)) continue;
 
-      if (lane.stuckSince(cutoff)) {
-        if (!leastStuck || lane.inFlight < leastStuck.inFlight) {
-          leastStuck = lane;
-        }
-        continue;
-      }
       if (!least || lane.inFlight < least.inFlight) least = lane;
     }
-    if (least) return least;
+    return least;
+  }
 
+  private leastBusyLane(): Lane {
+    const unstuck = this.leastBusyUnstuckLane();
+    if (unstuck) return unstuck;
+
+    const cutoff = performance.now() - this.busyAfterMs;
     const everyLaneStuck = this.lanes.every((lane) => lane.stuckSince(cutoff));
+    const leastStuck = this.lanes
+      .filter((lane) => lane.inFlight < LANE_IN_FLIGHT_MAX)
+      .reduce<Lane | null>(
+        (least, lane) =>
+          !least || lane.inFlight < least.inFlight ? lane : least,
+        null,
+      );
     if (leastStuck && !everyLaneStuck) return leastStuck;
 
     const reason = everyLaneStuck
