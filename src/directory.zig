@@ -744,18 +744,20 @@ pub const Directory = struct {
                 break :blk null;
             };
         }
-        if (restored.facts) {
-            self.facts.ready.store(true, .release);
-        } else {
-            self.facts_loader = std.Thread.spawn(
+        // The thread runs for a restored index too: it builds the views off the request path.
+        if (restored.facts) self.facts.ready.store(true, .release);
+        self.facts_loader = std.Thread.spawn(
+            .{},
+            load_facts_in_background,
+            .{self},
+        ) catch blk: {
+            log.warn(
+                "facts loader failed to start — an index that was not restored stays unready, " ++
+                    "and the first search builds the views",
                 .{},
-                load_facts_in_background,
-                .{self},
-            ) catch blk: {
-                log.warn("facts loader failed to start — query_links answers not ready", .{});
-                break :blk null;
-            };
-        }
+            );
+            break :blk null;
+        };
     }
 
     // WAL replay and the first spawn both need the trees to themselves: no worker may be
@@ -771,7 +773,25 @@ pub const Directory = struct {
     }
 
     fn load_facts_in_background(self: *Directory) void {
+        if (self.derived_restored.facts) assert(self.facts.ready.load(.acquire));
+        if (!self.derived_restored.facts) self.load_facts();
+        if (!self.facts.ready.load(.acquire)) return;
+        if (self.facts.loader_stop.load(.acquire)) return;
+
+        const started = std.Io.Clock.awake.now(self.io);
+        self.facts.warm(self.io, self.allocator) catch |err| {
+            log.warn("facts views not built at boot: {} — the first search builds them", .{err});
+            return;
+        };
+        log.info(
+            "facts views and adjacency built in {d} ms",
+            .{started.untilNow(self.io, .awake).toMilliseconds()},
+        );
+    }
+
+    fn load_facts(self: *Directory) void {
         assert(!self.facts.ready.load(.acquire));
+        assert(!self.derived_restored.facts);
         const started = std.Io.Clock.awake.now(self.io);
         @import("operations/operations.zig").load_facts_index(self) catch |err| {
             log.warn("facts index load stopped: {} — query_links answers not ready", .{err});
@@ -1616,6 +1636,45 @@ test "derived snapshot: a recovery that replayed entries is followed by a prompt
         try std.testing.expect(directory.derived_restored.facts);
         try std.testing.expect(directory.derived_restored.link_vectors);
         try std.testing.expect(!directory.derived_snapshot_file.owed);
+        try std.testing.expectEqual(@as(usize, 2), directory.facts.link_count(directory.io));
+    }
+}
+
+// Goal: the boot builds the facts views and the adjacency on its loader thread, for an index
+// loaded by scanning and for a restored one, so no request finds them missing. Method: start
+// the background threads on a fresh store and on its restored reopen, wait for the facts
+// thread alone, and read the index's own flags.
+test "the facts loader thread builds the views for a loaded and for a restored index" {
+    const allocator = std.testing.allocator;
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+
+    var links: [2]u64 = undefined;
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        _ = try seed_two_links(directory, &links);
+        try std.testing.expect(directory.facts.views_stale);
+        directory.start_background_threads();
+        directory.facts_loader.?.join();
+        directory.facts_loader = null;
+        try std.testing.expect(directory.facts.ready.load(.acquire));
+        try std.testing.expect(!directory.facts.views_stale);
+        try std.testing.expect(directory.facts.adjacency_built);
+    }
+    {
+        var directory = try Directory.open_test_instance(allocator, &temporary_directory);
+        defer directory.deinit_test_instance();
+        try directory.recover();
+        try std.testing.expect(directory.derived_restored.facts);
+        try std.testing.expect(directory.facts.views_stale);
+        try std.testing.expect(!directory.facts.adjacency_built);
+        directory.start_background_threads();
+        directory.facts_loader.?.join();
+        directory.facts_loader = null;
+        try std.testing.expect(!directory.facts.views_stale);
+        try std.testing.expect(directory.facts.adjacency_built);
         try std.testing.expectEqual(@as(usize, 2), directory.facts.link_count(directory.io));
     }
 }

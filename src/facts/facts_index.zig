@@ -1044,6 +1044,20 @@ pub const FactsIndex = struct {
         return out;
     }
 
+    /// Builds the views and the adjacency before any reader needs them. A restored or freshly
+    /// loaded index has neither, and the first reader would build both under the exclusive
+    /// lock on a reactor thread, holding every search behind it for as long as three million
+    /// links take to sort. The boot calls this from its loader thread instead; a reader that
+    /// arrives meanwhile waits on the same lock and then finds the index current.
+    pub fn warm(self: *FactsIndex, io: std.Io, gpa: std.mem.Allocator) !void {
+        assert(self.ready.load(.acquire));
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        assert(!self.loading);
+        try self.refresh(gpa);
+        assert(self.current());
+    }
+
     const Held = enum { shared, exclusive };
 
     /// Takes the lock a reader needs: shared when the views and the adjacency are current,
