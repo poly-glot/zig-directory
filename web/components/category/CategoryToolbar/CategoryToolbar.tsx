@@ -1,15 +1,7 @@
+import type { Sort, TagChip } from "../../../routes/category/_lib/types.ts";
 import TagChipRow from "../../common/TagChipRow/TagChipRow.tsx";
 import DensityToggle from "../../../islands/DensityToggle.tsx";
 import styles from "./CategoryToolbar.module.css";
-
-export type Sort = "relevance" | "recent" | "az";
-
-export interface TagChip {
-  tag: string;
-  count: number;
-  href: string;
-  active: boolean;
-}
 
 interface Props {
   currentPath: string;

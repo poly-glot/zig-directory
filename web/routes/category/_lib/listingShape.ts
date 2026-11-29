@@ -5,7 +5,7 @@ import {
   TAG_LIMIT,
   type TagChip,
 } from "./queryParams.ts";
-import type { LinkWithCategory } from "../../../components/category/ListingsSection/ListingsSection.tsx";
+import type { LinkWithCategory } from "../../../lib/types.ts";
 
 export function applySort(
   links: LinkWithCategory[],

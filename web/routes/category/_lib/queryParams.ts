@@ -1,10 +1,7 @@
 // Query-param parsing/building for the /category route. Lives next to the
 // route so the URL contract stays in one place.
 
-import type {
-  Sort,
-  TagChip,
-} from "../../../components/category/CategoryToolbar/CategoryToolbar.tsx";
+import type { Sort, TagChip } from "./types.ts";
 
 export type { Sort, TagChip };
 

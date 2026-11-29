@@ -7,6 +7,8 @@ import {
   linkTextFingerprint,
   type QueryEmbedding,
 } from "./dmoz-client.ts";
+import { DataCache, NEVER_EXPIRES } from "./data-cache.ts";
+import { queryVocabulary } from "./entities.ts";
 import { categoryNames } from "./format.ts";
 
 export const EMBEDDING_MODEL_REPO = "Xenova/bge-small-en-v1.5";
@@ -29,6 +31,12 @@ export const EMBEDDING_MODEL_DIR = Deno.env.get("EMBEDDING_MODEL_DIR") ??
 const QUERY_PREFIX =
   "Represent this sentence for searching relevant passages: ";
 const MAX_TOKENS = 128;
+const QUERY_EMBEDDING_CACHE_ENTRIES = 1_000;
+const WARM_UP_QUERY = "warm up";
+
+const queryEmbeddings = new DataCache<QueryEmbedding>(
+  QUERY_EMBEDDING_CACHE_ENTRIES,
+);
 
 type Embed = (text: string) => Promise<Float32Array>;
 
@@ -109,14 +117,21 @@ export async function embedQuery(
   if (!embed) return undefined;
 
   try {
-    return {
+    return await queryEmbeddings.cached(query, NEVER_EXPIRES, async () => ({
       model: EMBEDDING_MODEL,
       vector: await embed(QUERY_PREFIX + query),
-    };
+    }));
   } catch (e) {
     console.error("embedQuery failed, searching by keywords only:", e);
     return undefined;
   }
+}
+
+export function warmSearchModels(): void {
+  embedQuery(WARM_UP_QUERY);
+  queryVocabulary().catch((e) => {
+    console.error("query vocabulary unavailable at start:", e);
+  });
 }
 
 export async function storeCategoryVector(

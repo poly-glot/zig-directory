@@ -1,12 +1,7 @@
-import type { Link } from "../../../lib/dmoz-client.ts";
+import type { LinkWithCategory } from "../../../lib/types.ts";
 import SectionHead from "../../common/SectionHead/SectionHead.tsx";
 import LinkCard from "../../common/LinkCard/LinkCard.tsx";
 import { formatLongDate } from "../../../lib/format.ts";
-
-export interface LinkWithCategory extends Link {
-  categoryName: string;
-  categoryLinkCountSubtree: number;
-}
 
 interface Props {
   featuredLinks: LinkWithCategory[];
