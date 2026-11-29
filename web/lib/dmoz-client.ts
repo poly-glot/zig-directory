@@ -430,9 +430,28 @@ export interface IndexHealthEntry {
   coverageBp: number;
 }
 
+export type MaintenancePhase = "idle" | "pending" | "running";
+
+export interface MaintenanceJob {
+  phase: MaintenancePhase;
+  startedAt: number;
+  finishedAt: number;
+  status: number;
+  subStatus: number;
+}
+
+export interface MaintenanceSnapshot {
+  verifier: MaintenanceJob;
+  rebuild: MaintenanceJob;
+  categoriesRebuilt: number;
+  linksRebuilt: number;
+  queueEntriesDrained: number;
+}
+
 export interface IndexHealthSnapshot {
   lastRunAt: number;
   indices: IndexHealthEntry[];
+  maintenance?: MaintenanceSnapshot;
 }
 
 /** Parse `count` fixed-size structs from a contiguous buffer. */
@@ -1453,19 +1472,13 @@ export class DmozClient {
     return parseIndexHealth(resp.payload);
   }
 
-  async rebuildIndex(
-    name: string,
-  ): Promise<{ entriesInserted: number; elapsedMs: number }> {
+  async rebuildIndex(name: string): Promise<void> {
     const w = new BufferWriter();
     const bytes = encoder.encode(name);
     w.u8(bytes.length);
     w.raw(bytes);
     const resp = await this.request(Op.RebuildIndex, w.build());
     this.assertOk(resp);
-    const r = new BufferReader(resp.payload);
-    const entriesInserted = Number(r.u64());
-    const elapsedMs = r.u32();
-    return { entriesInserted, elapsedMs };
   }
 
   // -- Browse & Search --
@@ -1830,7 +1843,36 @@ function parseIndexHealth(payload: Uint8Array): IndexHealthSnapshot {
     const coverageBp = r.u32();
     indices.push({ name, primaryCount, secondaryCount, coverageBp });
   }
-  return { lastRunAt, indices };
+
+  const tailBytes = payload.length - r.offset;
+  if (tailBytes < REPAIR_QUEUE_BYTES + MAINTENANCE_BYTES) {
+    return { lastRunAt, indices };
+  }
+
+  r.skip(REPAIR_QUEUE_BYTES);
+  const maintenance: MaintenanceSnapshot = {
+    verifier: parseMaintenanceJob(r),
+    rebuild: parseMaintenanceJob(r),
+    categoriesRebuilt: r.u64(),
+    linksRebuilt: r.u64(),
+    queueEntriesDrained: r.u64(),
+  };
+
+  return { lastRunAt, indices, maintenance };
+}
+
+const REPAIR_QUEUE_BYTES = 32;
+const MAINTENANCE_BYTES = 62;
+const MAINTENANCE_PHASES: MaintenancePhase[] = ["idle", "pending", "running"];
+
+function parseMaintenanceJob(r: BufferReader): MaintenanceJob {
+  return {
+    phase: MAINTENANCE_PHASES[r.u8()] ?? "idle",
+    startedAt: r.i64(),
+    finishedAt: r.i64(),
+    status: r.u8(),
+    subStatus: r.u8(),
+  };
 }
 
 // ── Singleton ─────────────────────────────────────────────────

@@ -19,6 +19,7 @@ import {
   applyIntegrityAction,
   CONFIRM_FIELD,
   MAINTENANCE_COST,
+  maintenanceLines,
   RUN_VERIFIER_PHRASE,
 } from "../../lib/integrity-actions.ts";
 
@@ -89,6 +90,9 @@ export default define.page<typeof handler>(function IntegrityPage(props) {
 
       {message && <Banner variant="success" message={message} />}
       {error && <Banner variant="error" message={`Error: ${error}`} />}
+      {maintenanceLines(snapshot).map((line) => (
+        <Banner key={line} variant="info" message={line} />
+      ))}
 
       <div class="mt-16">
         <KpiStrip cells={summaryCells(snapshot)} compact />

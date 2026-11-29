@@ -1,27 +1,50 @@
 import { assertEquals, assertStringIncludes } from "jsr:@std/assert@^1";
-import { Op } from "./dmoz-protocol.gen.ts";
+import { Op, SubStatus } from "./dmoz-protocol.gen.ts";
 import { responseFrame, startFakeBackend } from "./dmoz-fake-backend.ts";
+import { getClient, type MaintenancePhase } from "./dmoz-client.ts";
 import {
   applyIntegrityAction,
   CONFIRM_FIELD,
+  maintenanceLines,
   rebuildPhrase,
   RUN_VERIFIER_PHRASE,
 } from "./integrity-actions.ts";
 
 const VERIFIED_AT_SECONDS = 1_800_000_000n;
+const HEAD_BYTES = 8 + 1;
+const REPAIR_QUEUE_BYTES = 32;
+const JOB_BYTES = 19;
+const PHASE_BYTE: Record<MaintenancePhase, number> = {
+  idle: 0,
+  pending: 1,
+  running: 2,
+};
 
-function snapshotPayload(): Uint8Array {
-  const payload = new Uint8Array(8 + 1);
-  new DataView(payload.buffer).setBigInt64(0, VERIFIED_AT_SECONDS, true);
-
-  return payload;
+interface FakeJob {
+  phase: MaintenancePhase;
+  finishedAt?: bigint;
+  status?: number;
+  subStatus?: number;
 }
 
-function rebuiltPayload(): Uint8Array {
-  const payload = new Uint8Array(8 + 4);
+function writeJob(view: DataView, offset: number, job: FakeJob): void {
+  view.setUint8(offset, PHASE_BYTE[job.phase]);
+  view.setBigInt64(offset + 1, VERIFIED_AT_SECONDS, true);
+  view.setBigInt64(offset + 9, job.finishedAt ?? 0n, true);
+  view.setUint8(offset + 17, job.status ?? 0);
+  view.setUint8(offset + 18, job.subStatus ?? 0);
+}
+
+function snapshotPayload(verifier: FakeJob, rebuild: FakeJob): Uint8Array {
+  const jobsOffset = HEAD_BYTES + REPAIR_QUEUE_BYTES;
+  const countsOffset = jobsOffset + 2 * JOB_BYTES;
+  const payload = new Uint8Array(countsOffset + 3 * 8);
   const view = new DataView(payload.buffer);
-  view.setBigUint64(0, 42n, true);
-  view.setUint32(8, 900, true);
+  view.setBigInt64(0, VERIFIED_AT_SECONDS, true);
+  writeJob(view, jobsOffset, verifier);
+  writeJob(view, jobsOffset + JOB_BYTES, rebuild);
+  view.setBigUint64(countsOffset, 7n, true);
+  view.setBigUint64(countsOffset + 8, 42n, true);
 
   return payload;
 }
@@ -33,23 +56,22 @@ function formWith(fields: Record<string, string>): FormData {
   return form;
 }
 
-Deno.env.set("KV_PATH", ":memory:");
-
 Deno.test({
   sanitizeResources: false,
-  name:
-    "integrity actions need their typed phrase and run on a client of their own",
+  sanitizeOps: false,
+  name: "integrity actions need their typed phrase and only ask for a run",
   async fn(t) {
-    let release = () => {};
-    let held: Promise<void> | null = null;
-    const backend = startFakeBackend(async (frame) => {
-      await held;
-
-      return responseFrame(
+    let verifier: FakeJob = { phase: "pending" };
+    let rebuild: FakeJob = { phase: "idle" };
+    let payload: (() => Uint8Array) | null = null;
+    const backend = startFakeBackend((frame) =>
+      responseFrame(
         frame.op,
-        frame.op === Op.RunVerifier ? snapshotPayload() : rebuiltPayload(),
-      );
-    });
+        frame.op === Op.RebuildIndex
+          ? new Uint8Array(24)
+          : (payload ?? (() => snapshotPayload(verifier, rebuild)))(),
+      )
+    );
     Deno.env.set("DMOZDB_HOST", "127.0.0.1");
     Deno.env.set("DMOZDB_PORT", String(backend.port));
 
@@ -73,67 +95,79 @@ Deno.test({
             assertStringIncludes(refusal.error ?? "", "Nothing was run");
           }
           assertEquals(backend.frames.length, 0);
-          assertEquals(backend.connectionCount(), 0);
         },
       );
 
+      await t.step("the verifier is requested, not waited for", async () => {
+        const outcome = await applyIntegrityAction(formWith({
+          action: "run_verifier",
+          [CONFIRM_FIELD]: RUN_VERIFIER_PHRASE,
+        }));
+
+        assertStringIncludes(outcome.message ?? "", "Verifier run requested");
+        assertEquals(backend.frames.map((frame) => frame.op), [
+          Op.RunVerifier,
+        ]);
+      });
+
       await t.step(
-        "the verifier runs on one new connection",
+        "a request that joins a run in progress says so",
         async () => {
+          verifier = { phase: "running" };
           const outcome = await applyIntegrityAction(formWith({
             action: "run_verifier",
             [CONFIRM_FIELD]: RUN_VERIFIER_PHRASE,
           }));
 
-          assertEquals(outcome, {
-            message: "Verifier completed at 2027-01-15T08:00:00.000Z.",
-          });
-          assertEquals(backend.frames.map((frame) => frame.op), [
-            Op.RunVerifier,
-          ]);
-          assertEquals(backend.connectionCount(), 1);
+          assertStringIncludes(outcome.message ?? "", "already running");
         },
       );
 
-      await t.step("a rebuild opens its own connection too", async () => {
+      await t.step("a rebuild is requested and read back", async () => {
+        rebuild = { phase: "pending" };
         const outcome = await applyIntegrityAction(formWith({
           action: "rebuild_index",
           name: "link_by_category",
           [CONFIRM_FIELD]: rebuildPhrase("link_by_category"),
         }));
 
-        assertEquals(outcome, {
-          message: "Rebuilt link_by_category: 42 entries inserted in 900 ms.",
-        });
-        assertEquals(backend.connectionCount(), 2);
+        assertStringIncludes(outcome.message ?? "", "Index rebuild requested");
+        assertEquals(backend.frames.slice(-2).map((frame) => frame.op), [
+          Op.RebuildIndex,
+          Op.IndexHealth,
+        ]);
+      });
+
+      await t.step("the health frame says where each run stands", async () => {
+        verifier = {
+          phase: "idle",
+          finishedAt: VERIFIED_AT_SECONDS,
+          status: 4,
+          subStatus: SubStatus.WritesDuringPass,
+        };
+        rebuild = { phase: "idle", finishedAt: VERIFIED_AT_SECONDS };
+        const [verifierLine, rebuildLine] = maintenanceLines(
+          await getClient().indexHealth(),
+        );
+
+        assertStringIncludes(verifierLine, "last run failed");
+        assertStringIncludes(verifierLine, "writes during pass");
+        assertStringIncludes(rebuildLine, "last run finished");
+        assertStringIncludes(
+          rebuildLine,
+          "7 category entries and 42 link entries",
+        );
       });
 
       await t.step(
-        "a second action is refused while one is running",
+        "a backend without the tail shows no run lines",
         async () => {
-          held = new Promise((resolve) => release = resolve);
-          const verify = formWith({
-            action: "run_verifier",
-            [CONFIRM_FIELD]: RUN_VERIFIER_PHRASE,
-          });
+          payload = () =>
+            snapshotPayload(verifier, rebuild).slice(0, HEAD_BYTES);
+          const snapshot = await getClient().indexHealth();
 
-          const first = applyIntegrityAction(verify);
-          await new Promise((resolve) => setTimeout(resolve, 50));
-          const second = await applyIntegrityAction(verify);
-
-          assertStringIncludes(second.error ?? "", "is still running");
-          assertEquals(backend.connectionCount(), 3);
-
-          release();
-          held = null;
-          assertStringIncludes(
-            (await first).message ?? "",
-            "Verifier completed",
-          );
-          assertStringIncludes(
-            (await applyIntegrityAction(verify)).message ?? "",
-            "Verifier completed",
-          );
+          assertEquals(snapshot.maintenance, undefined);
+          assertEquals(maintenanceLines(snapshot), []);
         },
       );
 
@@ -143,6 +177,7 @@ Deno.test({
         });
       });
     } finally {
+      getClient().close();
       await backend.close();
     }
   },

@@ -46,8 +46,8 @@ Response: [u32 len][u8 op][u8 status][u8 sub_status][u8 pad][u16 count][payload.
 | 16     | `list_all_links`          | no      | List links across all categories; optional status filter and cursor      |
 | 17     | `list_subtree_links`      | no      | List links in a subtree (transitive over all descendants) with pagination |
 | 18     | `index_health`            | no      | Verifier snapshot + slug-path repair queue depth + worker counters        |
-| 19     | `run_verifier`            | no      | Run the verifier inline, then return the `index_health` frame            |
-| 20     | `rebuild_index`           | no      | Rebuild the derived indexes if the cache holds them, drain the repair queue |
+| 19     | `run_verifier`            | no      | Ask the maintenance worker for a verifier pass, return the `index_health` frame at once |
+| 20     | `rebuild_index`           | no      | Ask the maintenance worker to rebuild the derived indexes and drain the repair queue |
 | 22     | `snapshot`                | no      | Checkpoint (journaled page + header flush, WAL truncate), write `snapshot.meta` |
 | 23     | `op_latency_stats`        | no      | Per-op latency percentiles since boot                                    |
 | 24     | `bulk_import`             | yes     | Insert up to 50,000 links from one frame (importer path)                 |
@@ -102,6 +102,7 @@ Codes 21 and 31–33 are unassigned.
 | 10     | `duplicate_slug`      | `duplicate`          | A sibling category already has that slug (create, rename, or move) |
 | 11     | `embedding_model_mismatch` | `invalid`       | `put_link_vectors` model differs from the one the store already holds |
 | 12     | `too_broad`           | `invalid`            | A search or `query_links` question matches more than one request may read; it is refused, never answered in part |
+| 13     | `writes_during_pass`  | `err`                | The last verifier pass published nothing because writes landed while it counted (maintenance tail of op 18) |
 
 ## CRUD Operations
 
@@ -366,17 +367,35 @@ Response: header + state snapshot + repair-queue surface
   [i64 slug_path_repair_worker_last_tick_ms]
   [u64 slug_path_repair_worker_tasks_processed]
   [u64 slug_path_repair_worker_chunks_processed]
+  maintenance tail (62 bytes, absent from servers older than 2026-11-29; read it only if the bytes are there):
+  verifier job, then rebuild job, each
+    [u8 phase: 0=idle 1=pending 2=running][i64 started_at][i64 finished_at][u8 status][u8 sub_status]
+  [u64 categories_rebuilt][u64 links_rebuilt][u64 queue_entries_drained]   (last rebuild that succeeded)
 ```
 
-**Run verifier (op=19)**: runs `verifier.run_once` inline on the reactor thread and returns the refreshed `index_health`
-frame. A pass that fails, or that a write landed during (its trees were counted at different moments, so drift would be
-misread), publishes nothing and answers `err` with the previous snapshot kept; run it again when writes are quiet. On the
-3M-link store a pass takes about 15 minutes, so steady writes keep it from publishing.
+`started_at` and `finished_at` are wall-clock seconds, zero until the job has started or finished once since the
+process started; `status` and `sub_status` describe the last finished run and mean nothing while `finished_at` is zero.
+The tail lives in memory and starts empty after a restart.
+
+**Run verifier (op=19)**: asks the maintenance worker for one pass and returns the `index_health` frame at once; the
+pass itself runs on that worker, never on a reactor thread, and starts within a second. A request made while a pass is
+pending or running joins it: no second pass is queued. Follow the run through the verifier job of op 18. A pass that
+fails, or that a write landed during (its trees were counted at different moments, so drift would be misread), publishes
+nothing: `last_run_at` and the counts keep the previous pass and the job reports `err` with `writes_during_pass`; run it
+again when writes are quiet. On the 3M-link store a pass takes about 15 minutes, so steady writes keep it from
+publishing. The op answers `err` only when the maintenance worker failed to start.
 
 **Rebuild index (op=20)**
 ```
 Response: [u64 categories_rebuilt][u64 links_rebuilt][u64 queue_entries_drained]
 ```
+
+The op asks the same worker for one rebuild and answers at once; the three counts are those of the last rebuild that
+succeeded (zero before the first), kept for clients written when the op ran the rebuild itself. Follow the run, and
+read its refusal or failure, through the rebuild job of op 18. Requests coalesce as for op 19, and because one thread
+runs both scans a rebuild and a verifier pass never overlap; a rebuild requested with a pass runs first. Moving the
+rebuild off the reactor does not make it cheap for readers: `browse_path` drains a memtable before it reads and so waits
+on the drain lock the rebuild holds, and the reactor serving it waits with it (14 s on the 92k-link store, 2026-11-29).
 
 The rebuild truncates and refills the derived trees while holding the write, drain and apply locks, so no page can be
 flushed until it ends. Before truncating anything it refuses:

@@ -215,8 +215,10 @@ image-pull Secret `ocirsecret` is copied into the namespace by the pipeline on e
   [A crawler or abusive client](#a-crawler-or-abusive-client).
 - `dbMs` low but `ms` high, or `kubectl -n dmozdb top pods` shows web pods at their 500m limit: web CPU. Check
   `kubectl -n dmozdb get hpa web`. If it is already at 4 there is no more to add on this cluster.
-- Everything slow at once, with `dmozLaneReset` lines: someone may have started "run verifier" or "rebuild index"
-  in `/admin`. Each blocks one of the backend's threads for about 15 minutes. Wait; do not restart the backend.
+- Everything slow at once: someone may have started "run verifier" or "rebuild index" in `/admin` (the backend logs
+  `verifier run requested` or `rebuild run requested`, and `/admin/integrity` shows it running). The scan runs on a
+  background thread and reads the whole store for about 15 minutes, which pushes the page cache out. Wait; do not
+  restart the backend.
 
 ### Site returning 503
 
@@ -416,8 +418,11 @@ compare counts; then put a schedule on both volumes (an OCI backup policy) and w
 - **A stranger can lock one account's sign-in for ten minutes** by failing its password ten times.
 - **No scheduled backup and no rehearsed restore.**
 - **No log aggregation and no metrics history.** Logs die with the pod; `kubectl top` shows only the present.
-- **Admin "run verifier" and "rebuild index" block a backend thread for about 15 minutes.** They need a typed
-  confirmation, but nothing stops an admin from starting one at a busy time.
+- **Admin "run verifier" and "rebuild index" read the whole store for about 15 minutes.** They run on the
+  maintenance worker, not a request thread, but the scan competes for the disk and the page cache. They need a typed
+  confirmation, but nothing stops an admin from starting one at a busy time. A backend told to stop during a scan
+  finishes the scan first; one that outlasts the pod's 300 s grace period is killed and recovers from the WAL at boot,
+  without a derived snapshot.
 - **The storage engine holds about 220 MiB more memory than it needs.** Fixed in an unreleased zigstore change.
 - **The monitor's failure path has not been exercised live**, and an issue on GitHub is its only alert.
 - **Network policies are not enforced.** The cluster's CNI is flannel; the policies in
