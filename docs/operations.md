@@ -66,7 +66,10 @@ restarts. The probe sends a fixed set of cheap requests to production (14 routes
 not 2xx, any request takes over 10 s or a p95 is over its budget. Set `BASE=http://localhost:8000` to aim it
 elsewhere.
 
-`.github/workflows/search-monitor.yaml` runs the same probe at minutes 7 and 37 of every hour. A failing run opens
+`.github/workflows/search-monitor.yaml` is scheduled to run the same probe every ten minutes, but GitHub does not
+keep to that schedule for this repository: on 2026-11-27 to 29 the scheduled runs were eight to nine hours apart.
+Treat it as a check a few times a day, not as an uptime alarm. Run it by hand from the Actions tab at any time;
+`drill=true` fails on purpose to exercise the report. A failing run opens
 the GitHub issue "Search monitor failing", or comments on it if it is open. The first passing run comments and
 closes it. The passing path has run; the failing path has never fired on a real outage.
 
@@ -424,7 +427,9 @@ compare counts; then put a schedule on both volumes (an OCI backup policy) and w
   finishes the scan first; one that outlasts the pod's 300 s grace period is killed and recovers from the WAL at boot,
   without a derived snapshot.
 - **The storage engine holds about 220 MiB more memory than it needs.** Fixed in an unreleased zigstore change.
-- **The monitor's failure path has not been exercised live**, and an issue on GitHub is its only alert.
+- **There is no timely uptime alarm.** The monitor's report was exercised on 2026-11-29 (a drill opened issue #54
+  and the next run closed it), but GitHub runs the schedule hours apart and an issue is its only alert. An
+  external uptime checker requesting `/healthz/backend` every few minutes would close this; it needs an account.
 - **Network policies are not enforced.** The cluster's CNI is flannel; the policies in
   `deployment/base/networkpolicy.yaml` are intent only. The real boundary is ClusterIP services and the backend's
   `DMOZDB_TRUSTED` list.
