@@ -126,6 +126,15 @@ Every request reaches a web pod with `X-Forwarded-For: 10.244.0.1`, the cluster'
 - DO: **Send `Retry-After` with every 429,** from `retryAfterHeader(verdict)`: the seconds until the refusing window ends.
 - The counters live in the shared KV store, so the limits hold across pods. Windows are fixed, not sliding: a burst across a boundary can reach twice the limit.
 
+### Submission brakes (`web/routes/submit/_lib/brakes.ts`)
+
+Sign-up is open and a submission is a backend write that an editor must review, so one account could fill the queue.
+
+- `submissionRefusal` runs where step 4 is finalised, never on the earlier steps. It refuses when the user already has `PENDING_SUBMISSIONS_MAX` (10) pending submissions, asked of the backend with the same per-submitter list op the dashboard uses and a limit of 10, and then when the `submission` limits (5 an hour, 20 a day, keyed on the user id) are spent. The pending check comes first so a full queue does not spend the hourly allowance.
+- A refusal re-renders the review step with the reason and answers 429 with `Retry-After`: the end of the limiter window, or one hour for a full queue, since nobody knows when an editor will clear it.
+- A `createSubmission` that fails gives the attempt back.
+- An admin is not braked: that role creates links directly under `/admin`, so a brake on its submissions would stop nothing.
+
 ### Sign-up form (`web/routes/auth/_lib/signUp.ts`)
 
 With no per-client key, the register form carries two checks of its own before the site ceiling.
