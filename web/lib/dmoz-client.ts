@@ -44,7 +44,8 @@ const REQUEST_FRAME_MAX_BYTES = 65_535;
 const POOL_SIZE_DEFAULT = 4;
 const POOL_SIZE_MAX = 16;
 
-export const LANE_IN_FLIGHT_MAX = 32;
+export const LANE_IN_FLIGHT_MAX = 256;
+export const BUSY_AFTER_MS = 4_000;
 export const BACKEND_BUSY_STATUS = 0x100;
 
 const READ_ONLY_OPS: ReadonlySet<number> = new Set([
@@ -543,10 +544,12 @@ export type BackendConnect = (
 
 export interface DmozClientOptions {
   poolSize?: number;
+  busyAfterMs?: number;
   connect?: BackendConnect;
 }
 
 interface LaneRequest {
+  enqueuedAt: number;
   settled: boolean;
   resolve(response: RawResponse): void;
   reject(error: Error): void;
@@ -586,8 +589,9 @@ function closeQuietly(conn: LaneConn): void {
 }
 
 class Lane {
-  inFlight = 0;
   private conn: LaneConn | null = null;
+  private epoch = 0;
+  private unsettled = new Set<LaneRequest>();
   private awaiting: LaneRequest[] = [];
   private unsent = new Set<LaneRequest>();
   private readBuffer: Uint8Array = new Uint8Array(0);
@@ -598,6 +602,15 @@ class Lane {
     private readonly address: Deno.ConnectOptions,
     private readonly connect: BackendConnect,
   ) {}
+
+  get inFlight(): number {
+    return this.unsettled.size;
+  }
+
+  stuckSince(cutoff: number): boolean {
+    const oldest = this.unsettled.values().next().value;
+    return oldest !== undefined && oldest.enqueuedAt < cutoff;
+  }
 
   send(
     op: number,
@@ -612,10 +625,11 @@ class Lane {
       request.settled = true;
       clearTimeout(timer);
       this.unsent.delete(request);
-      this.inFlight -= 1;
+      this.unsettled.delete(request);
     };
 
     const request: LaneRequest = {
+      enqueuedAt,
       settled: false,
       resolve: (response) => {
         if (request.settled) return;
@@ -637,7 +651,7 @@ class Lane {
       this.reset(reason);
     }, timeoutMs);
 
-    this.inFlight += 1;
+    this.unsettled.add(request);
     this.unsent.add(request);
     this.sendChain = this.sendChain.then(async () => {
       const written = await this.write(request, frame);
@@ -692,13 +706,21 @@ class Lane {
   private async connected(): Promise<LaneConn> {
     if (this.conn) return this.conn;
 
+    const epoch = this.epoch;
     const conn = await this.connect(this.address);
+    if (epoch !== this.epoch) {
+      closeQuietly(conn);
+      throw new Error("lane was reset while connecting");
+    }
+
     this.conn = conn;
     this.readLoop(conn);
     return conn;
   }
 
   private drop(retryable: boolean): number {
+    this.epoch += 1;
+
     const conn = this.conn;
     this.conn = null;
     if (conn) closeQuietly(conn);
@@ -797,6 +819,7 @@ class Lane {
 export class DmozClient {
   private readonly lanes: Lane[];
   private readonly requestTimeoutMs: number;
+  private readonly busyAfterMs: number;
 
   constructor(
     host?: string,
@@ -813,6 +836,7 @@ export class DmozClient {
     const connect = options.connect ?? Deno.connect;
 
     this.requestTimeoutMs = requestTimeoutMs;
+    this.busyAfterMs = options.busyAfterMs ?? BUSY_AFTER_MS;
     this.lanes = Array.from(
       { length: poolSize },
       (_, index) => new Lane(index, address, connect),
@@ -873,16 +897,33 @@ export class DmozClient {
   }
 
   private leastBusyLane(): Lane {
-    let least = this.lanes[0];
-    for (const lane of this.lanes) {
-      if (lane.inFlight < least.inFlight) least = lane;
-    }
-    if (least.inFlight < LANE_IN_FLIGHT_MAX) return least;
+    const cutoff = performance.now() - this.busyAfterMs;
+    let least: Lane | undefined;
+    let leastStuck: Lane | undefined;
 
+    for (const lane of this.lanes) {
+      if (lane.inFlight >= LANE_IN_FLIGHT_MAX) continue;
+
+      if (lane.stuckSince(cutoff)) {
+        if (!leastStuck || lane.inFlight < leastStuck.inFlight) {
+          leastStuck = lane;
+        }
+        continue;
+      }
+      if (!least || lane.inFlight < least.inFlight) least = lane;
+    }
+    if (least) return least;
+
+    const everyLaneStuck = this.lanes.every((lane) => lane.stuckSince(cutoff));
+    if (leastStuck && !everyLaneStuck) return leastStuck;
+
+    const reason = everyLaneStuck
+      ? `a request waiting over ${this.busyAfterMs}ms`
+      : `${LANE_IN_FLIGHT_MAX} requests`;
     throw new DmozError(
       BACKEND_BUSY_STATUS,
       SubStatus.None,
-      `dmozdb backend busy: all ${this.lanes.length} lanes hold ${LANE_IN_FLIGHT_MAX} requests`,
+      `dmozdb backend busy: all ${this.lanes.length} lanes hold ${reason}`,
     );
   }
 

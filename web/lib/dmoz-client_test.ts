@@ -183,26 +183,152 @@ Deno.test("a request that timed out before its turn is never written", async () 
   }
 });
 
-Deno.test("when every lane is full the next request is refused at once as backend busy", async () => {
+Deno.test("a large burst the backend answers promptly completes with no busy rejection", async () => {
+  const backend = startFakeBackend(pingOnly);
+  const client = new DmozClient("127.0.0.1", backend.port, 5_000, {
+    poolSize: 4,
+  });
+  try {
+    await Promise.all(Array.from({ length: 400 }, () => client.ping()));
+
+    assertEquals(backend.frames.length, 400);
+    assertEquals(backend.connectionCount(), 4);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("once every lane has had a request outstanding past the threshold the next is refused at once as backend busy", async () => {
   const backend = startFakeBackend(() => undefined);
   const client = new DmozClient("127.0.0.1", backend.port, 5_000, {
     poolSize: 2,
+    busyAfterMs: 50,
   });
   try {
-    const held = Array.from(
-      { length: 2 * LANE_IN_FLIGHT_MAX },
-      () => client.ping().catch(() => undefined),
+    const held = [client.ping(), client.ping(), client.ping()].map((ping) =>
+      ping.catch(() => undefined)
     );
+    await after(100, undefined);
 
     const started = performance.now();
     const error = await assertRejects(() => client.ping());
     assert(isBackendBusy(error));
-    assert(performance.now() - started < 100);
+    assert(performance.now() - started < 30);
+    assertEquals(backend.frames.length, 3);
 
     client.close();
     await Promise.all(held);
   } finally {
     client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("a new request avoids a stuck lane while another lane still answers", async () => {
+  const backend = startFakeBackend((frame) =>
+    frame.connection === 1 ? undefined : pingOnly(frame)
+  );
+  const client = new DmozClient("127.0.0.1", backend.port, 5_000, {
+    poolSize: 2,
+    busyAfterMs: 50,
+  });
+  try {
+    const hung = client.ping().catch(() => undefined);
+    await after(100, undefined);
+
+    await Promise.all(Array.from({ length: 6 }, () => client.ping()));
+    assertEquals(
+      backend.frames.filter((frame) => frame.connection === 1).length,
+      1,
+    );
+
+    client.close();
+    await hung;
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+Deno.test("the per-lane count cap still refuses at once before any request is old", async () => {
+  const backend = startFakeBackend(() => undefined);
+  const client = new DmozClient("127.0.0.1", backend.port, 5_000, {
+    poolSize: 1,
+  });
+  try {
+    const held = Array.from(
+      { length: LANE_IN_FLIGHT_MAX },
+      () => client.ping().catch(() => undefined),
+    );
+
+    const error = await assertRejects(() => client.ping());
+    assert(isBackendBusy(error));
+
+    client.close();
+    await Promise.all(held);
+  } finally {
+    client.close();
+    await backend.close();
+  }
+});
+
+function countingCloses(delayMs: number) {
+  const sockets = { opened: 0, closed: 0 };
+  const connect: BackendConnect = async (options) => {
+    await after(delayMs, undefined);
+    const conn = await Deno.connect(options);
+    sockets.opened += 1;
+
+    return {
+      read: (buffer) => conn.read(buffer),
+      write: (bytes) => conn.write(bytes),
+      close: () => {
+        sockets.closed += 1;
+        conn.close();
+      },
+    };
+  };
+  return { sockets, connect };
+}
+
+Deno.test("a connect that lands after the client was closed has its socket closed", async () => {
+  const backend = startFakeBackend(pingOnly);
+  const { sockets, connect } = countingCloses(100);
+  const client = new DmozClient("127.0.0.1", backend.port, 2_000, {
+    poolSize: 1,
+    connect,
+  });
+  try {
+    const abandoned = assertRejects(() => client.ping(), Error, "lost");
+    await after(20, undefined);
+    client.close();
+    await abandoned;
+    await after(200, undefined);
+
+    assertEquals(sockets, { opened: 1, closed: 1 });
+    assertEquals(backend.frames.length, 0);
+  } finally {
+    await backend.close();
+  }
+});
+
+Deno.test("a connect that lands after its request timed out has its socket closed", async () => {
+  const backend = startFakeBackend(pingOnly);
+  const { sockets, connect } = countingCloses(300);
+  const client = new DmozClient("127.0.0.1", backend.port, SHORT_TIMEOUT_MS, {
+    poolSize: 1,
+    connect,
+  });
+  try {
+    await withSilencedResetLog(async () => {
+      await assertRejects(() => client.ping(), Error, "timed out");
+      await after(300, undefined);
+    });
+
+    assertEquals(sockets, { opened: 1, closed: 1 });
+    assertEquals(backend.frames.length, 0);
+  } finally {
     await backend.close();
   }
 });
