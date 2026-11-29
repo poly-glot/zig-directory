@@ -5,7 +5,7 @@ const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const SECOND_MS = 1000;
-const COMMIT_ATTEMPTS_MAX = 5;
+const WINDOW_MS_PART = 4;
 const SUBJECT_LENGTH_MAX = 256;
 const SITE_ID = "all";
 
@@ -111,27 +111,61 @@ export function limiterKeys(
   return keys;
 }
 
-async function adjustAttempts(
+type Tally = "taken" | "returned";
+
+function counterKey(
   action: RateLimitedAction,
   { rule, id }: LimiterKey,
-  delta: 1 | -1,
   now: number,
-): Promise<boolean> {
-  const { scope, attemptsMax, windowMs } = rule;
-  const window = Math.floor(now / windowMs);
-  const key = ["rate_limit", action, scope, id, windowMs, window];
-  const kv = await getKv();
+): Deno.KvKey {
+  const window = Math.floor(now / rule.windowMs);
 
-  for (let commit = 0; commit < COMMIT_ATTEMPTS_MAX; commit++) {
-    const entry = await kv.get<number>(key);
-    const attempts = (entry.value ?? 0) + delta;
-    if (attempts > attemptsMax || attempts < 0) return false;
+  return ["rate_limit", action, rule.scope, id, rule.windowMs, window];
+}
 
-    const result = await kv.atomic().check(entry)
-      .set(key, attempts, { expireIn: windowMs }).commit();
-    if (result.ok) return true;
-  }
-  return false;
+function windowMsOf(counter: Deno.KvKey): number {
+  return counter[WINDOW_MS_PART] as number;
+}
+
+function tallied(value: Deno.KvU64 | null): bigint {
+  return value?.value ?? 0n;
+}
+
+async function keepExpiry(
+  kv: Deno.Kv,
+  entry: Deno.KvEntryMaybe<Deno.KvU64>,
+  expireIn: number,
+): Promise<void> {
+  if (entry.value === null) return;
+
+  await kv.atomic().check(entry).set(entry.key, entry.value, { expireIn })
+    .commit();
+}
+
+async function tally(
+  kv: Deno.Kv,
+  counter: Deno.KvKey,
+  which: Tally,
+): Promise<bigint> {
+  const taken = [...counter, "taken"];
+  const returned = [...counter, "returned"];
+  await kv.atomic().sum(which === "taken" ? taken : returned, 1n).commit();
+
+  const entries = await kv.getMany<[Deno.KvU64, Deno.KvU64]>([taken, returned]);
+  await keepExpiry(
+    kv,
+    entries[which === "taken" ? 0 : 1],
+    windowMsOf(counter),
+  );
+
+  return tallied(entries[0].value) - tallied(entries[1].value);
+}
+
+async function giveBack(
+  kv: Deno.Kv,
+  counters: readonly Deno.KvKey[],
+): Promise<void> {
+  for (const counter of counters) await tally(kv, counter, "returned");
 }
 
 function secondsUntilWindowEnds(windowMs: number, now: number): number {
@@ -140,20 +174,23 @@ function secondsUntilWindowEnds(windowMs: number, now: number): number {
   return Math.ceil((windowEndsAt - now) / SECOND_MS);
 }
 
-export async function consumeAttempt(
+async function consumeKeys(
   action: RateLimitedAction,
   source: AttemptSource,
-  now: number = Date.now(),
+  now: number,
 ): Promise<AttemptVerdict> {
-  const consumed: LimiterKey[] = [];
+  const kv = await getKv();
+  const consumed: Deno.KvKey[] = [];
 
   for (const key of limiterKeys(action, source)) {
-    if (await adjustAttempts(action, key, 1, now)) {
-      consumed.push(key);
+    const counter = counterKey(action, key, now);
+    const attempts = await tally(kv, counter, "taken");
+    if (attempts <= BigInt(key.rule.attemptsMax)) {
+      consumed.push(counter);
       continue;
     }
 
-    for (const taken of consumed) await adjustAttempts(action, taken, -1, now);
+    await giveBack(kv, consumed);
 
     return {
       allowed: false,
@@ -164,13 +201,33 @@ export async function consumeAttempt(
   return ALLOWED;
 }
 
+export async function consumeAttempt(
+  action: RateLimitedAction,
+  source: AttemptSource,
+  now: number = Date.now(),
+): Promise<AttemptVerdict> {
+  try {
+    return await consumeKeys(action, source, now);
+  } catch (e) {
+    console.error(JSON.stringify({ rateLimitFailedOpen: action }), e);
+
+    return ALLOWED;
+  }
+}
+
 export async function refundAttempt(
   action: RateLimitedAction,
   source: AttemptSource,
   now: number = Date.now(),
 ): Promise<void> {
-  for (const key of limiterKeys(action, source)) {
-    await adjustAttempts(action, key, -1, now);
+  const counters = limiterKeys(action, source).map((key) =>
+    counterKey(action, key, now)
+  );
+
+  try {
+    await giveBack(await getKv(), counters);
+  } catch (e) {
+    console.error(JSON.stringify({ rateLimitRefundLost: true }), e);
   }
 }
 

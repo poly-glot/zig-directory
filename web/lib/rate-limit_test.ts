@@ -1,4 +1,5 @@
 import { assert, assertEquals } from "jsr:@std/assert@^1";
+import { getKv } from "./kv-users.ts";
 import {
   accountSubject,
   clientAddress,
@@ -219,6 +220,82 @@ Deno.test({
         .allowed,
     );
   },
+});
+
+function siteCounter(tallyName: string, now: number): Deno.KvKey {
+  const { windowMs } = RATE_LIMITS.login[0];
+
+  return [
+    "rate_limit",
+    "login",
+    "site",
+    "all",
+    windowMs,
+    Math.floor(now / windowMs),
+    tallyName,
+  ];
+}
+
+Deno.test({
+  ...kvTest,
+  name:
+    "fifty concurrent sign-ins to different accounts are all counted, none refused",
+  async fn() {
+    const now = DAY_START + 6 * DAY_MS;
+    const kv = await getKv();
+    const accounts = Array.from({ length: 50 }, (_, i) => ({
+      address: NAT_GATEWAY,
+      subject: `user${i}@example.com`,
+    }));
+
+    const verdicts = await Promise.all(
+      accounts.map((account) => consumeAttempt("login", account, now)),
+    );
+
+    assertEquals(verdicts.filter((verdict) => !verdict.allowed), []);
+    assertEquals(
+      (await kv.get<Deno.KvU64>(siteCounter("taken", now))).value?.value,
+      50n,
+    );
+
+    await Promise.all(
+      accounts.map((account) => refundAttempt("login", account, now)),
+    );
+
+    assertEquals(
+      (await kv.get<Deno.KvU64>(siteCounter("returned", now))).value?.value,
+      50n,
+    );
+    for (let attempt = 0; attempt < 600; attempt++) {
+      const fresh = { address: NAT_GATEWAY, subject: `later${attempt}@x.com` };
+      assert((await consumeAttempt("login", fresh, now)).allowed);
+    }
+    assertEquals(
+      (await consumeAttempt("login", { subject: "one-more@x.com" }, now))
+        .allowed,
+      false,
+    );
+  },
+});
+
+Deno.test("a store that cannot be reached lets the attempt through", async () => {
+  const kv = await getKv();
+  const original = kv.atomic.bind(kv);
+  const originalError = console.error;
+  kv.atomic = () => {
+    throw new Error("kv unreachable");
+  };
+  console.error = () => {};
+
+  try {
+    const verdict = await consumeAttempt("login", { subject: "down@x.com" });
+
+    assertEquals(verdict.allowed, true);
+    await refundAttempt("login", { subject: "down@x.com" });
+  } finally {
+    kv.atomic = original;
+    console.error = originalError;
+  }
 });
 
 Deno.test("the client address is the one the nearest proxy saw", () => {
