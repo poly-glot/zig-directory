@@ -26,12 +26,14 @@ export default function ConfirmModal(
 
   useEffect(() => {
     if (!open) return;
-    typed.value = "";
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      typed.value = "";
+    };
   }, [open]);
 
   if (!open) return null;
