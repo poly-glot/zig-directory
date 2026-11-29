@@ -134,6 +134,14 @@ The MCP server and the country-facets island call the `GET` routes under `/api/v
 - A search served from the cache writes no search log line; the access log counts that traffic. A background refresh times itself with its own stopwatch, never the one of the request that triggered it.
 - `warmSearchModels()` in `main.ts` loads the embedder and the query vocabulary at start, so the first search on a new pod does not pay for the model load. It logs a failure and carries on.
 
+## Admin integrity actions (`web/lib/integrity-actions.ts`)
+
+"Run verifier" and "rebuild index" are synchronous in dmozdb: the reactor thread that takes the request does the whole job, about fifteen minutes on the production store, and serves nothing else meanwhile. Every connection that thread accepted waits, public ones included. Until the backend runs them in the background the web side only makes them hard to start by accident and keeps them off the shared pool.
+
+- DO: **Require the typed phrase on the server.** `applyIntegrityAction` runs nothing unless the `confirm` field equals `run verifier` or `rebuild <index name>`. The `TypedConfirmForm` island opens the same `ConfirmModal` the bulk delete uses, with `MAINTENANCE_COST` as its body, and fills the field when the phrase is typed; without JavaScript the POST is refused with the phrase in the error. The page shows the same warning above the button.
+- DO: **Give each run its own `DmozClient`,** one lane, a 30 minute timeout, closed when the call returns. On the shared client the job would hold one of the pool's lanes past `BUSY_AFTER_MS`, count as stuck, and its 10 s request timeout would reset the lane long before the job ended.
+- The browser request will usually be cut by the ingress long before the job ends, and a pod that is told to stop gives up after its 25 s drain. The job carries on in dmozdb either way; reload the page later to see the new verifier time.
+
 ## Abuse limits (`web/lib/rate-limit.ts`)
 
 Every request reaches a web pod with `X-Forwarded-For: 10.244.0.1`, the cluster's NAT gateway: the ingress does not preserve client addresses. A limit keyed on that address is one counter for the whole site, so ten failed sign-ins by anyone locked everyone out and the eleventh sign-up in an hour was refused. The address is therefore not a key unless it says something about the client.
