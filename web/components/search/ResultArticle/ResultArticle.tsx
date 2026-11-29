@@ -18,7 +18,8 @@ function MoreFromSite({ count, site }: { count: number; site: string }) {
   const href = siteSearchHref(site);
   return (
     <p class={styles.more}>
-      {count} more from {href ? <a class="under" href={href}>{site}</a> : site}
+      {count} more from{" "}
+      {href ? <a class="under" href={href} rel="nofollow">{site}</a> : site}
     </p>
   );
 }

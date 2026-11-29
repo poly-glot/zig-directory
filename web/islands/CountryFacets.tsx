@@ -58,6 +58,7 @@ export default function CountryFacets({ words }: Props) {
           key={group.key}
           class={styles.chip}
           href={countryHref(group.key, words)}
+          rel="nofollow"
         >
           {REGION.of(group.key) ?? group.key}{" "}
           <span class={styles.count}>

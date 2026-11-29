@@ -10,6 +10,9 @@ export interface State {
   title?: string;
   /** Meta description set by each route; unset → site default. */
   description?: string;
+  robots?: string;
 }
+
+export const NOINDEX_FOLLOW = "noindex, follow";
 
 export const define = createDefine<State>();

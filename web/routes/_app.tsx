@@ -26,6 +26,7 @@ export default define.page(function App({ Component, state }) {
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>{title}</title>
         <meta name="description" content={description} />
+        {state.robots ? <meta name="robots" content={state.robots} /> : null}
         {sharedCss ? <link rel="stylesheet" href={sharedCss} /> : null}
       </head>
       <body>
