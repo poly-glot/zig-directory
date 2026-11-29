@@ -10,6 +10,9 @@ commit history, and the pull request numbers are the ones in that history. The f
 
 ### Added
 
+- zigstore 4.0.1: the page cache and the connection buffers are reserved instead of committed at start-up and a
+  cache frame no longer carries a page of padding, which returns about 220 MiB to the page cache on the production
+  settings. A cache larger than the memory limit now fails once warm, not at boot.
 - MIT licence, the same text as zigstore.
 - `docs/protocol.md`, `docs/architecture.md` and `docs/operations.md`, split out of the README.
 - `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `NOTICE.md`, issue templates and a pull request template.
