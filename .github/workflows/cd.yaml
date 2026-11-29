@@ -154,9 +154,14 @@ jobs:
     # --cascade=orphan recreate); after that, push-to-main applies normally.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
-    # Worst case: 20 min for web and mcp with their undos, 40 for dmozdb and
-    # 21 for a smoke test that uses every retry.
-    timeout-minutes: 90
+    # 20 min for web and mcp with their undos, 40 for dmozdb, 10 waiting on
+    # /healthz/backend, then the smoke test: after a backend change up to 20
+    # attempts of about a minute each, 60 s apart, so 40. That is 110; the
+    # rest is slack. A probe whose every request hangs for its full 10 s
+    # takes over three minutes an attempt and would run into this limit,
+    # which ends the job the same way a failed smoke test does: main is left
+    # naming the previous images.
+    timeout-minutes: 120
     name: Deploy
     steps:
       - name: Check out code
@@ -174,12 +179,19 @@ jobs:
       # Deploys are serialised but not ordered: if the web image already
       # running was built from a descendant of this commit, a newer deploy got
       # here first and applying this one would roll production backwards.
-      # Re-running the commit that is live is allowed.
+      # Re-running the commit that is live is allowed. This fails closed: a
+      # Deployment that does not exist yet (first deploy) is an empty answer,
+      # and any other kubectl error fails the step, because "could not tell"
+      # must not read as "nothing newer is live".
       - name: Skip when a newer commit is already deployed
         id: order
         run: |
-          LIVE_IMAGE="$(kubectl --namespace "$NAMESPACE" get deployment/web \
-            --output jsonpath='{.spec.template.spec.containers[0].image}' 2> /dev/null || true)"
+          if ! LIVE_IMAGE="$(kubectl --namespace "$NAMESPACE" get deployment/web \
+            --ignore-not-found \
+            --output jsonpath='{.spec.template.spec.containers[0].image}')"; then
+            echo "::error::could not read the live web image, so cannot tell whether ${SHA} is superseded"
+            exit 1
+          fi
           LIVE_SHA="${LIVE_IMAGE##*:}"
           LIVE_SHA="${LIVE_SHA%-web}"
 
@@ -210,7 +222,8 @@ jobs:
       # The new tags are written to the kustomization in the working tree only.
       # They are committed to main by the last step, after the rollout and the
       # smoke test, so main never names an image that failed to deploy. The
-      # revisions recorded here are where a failed web or mcp rollout goes back.
+      # revisions recorded here are where a failed web or mcp rollout goes back,
+      # and backend_changed tells the smoke test whether dmozdb restarted.
       - name: Apply
         id: apply
         if: steps.order.outputs.superseded != 'true'
@@ -219,12 +232,19 @@ jobs:
           BACKEND_SHA: ${{ needs.ci.outputs.BACKEND_SHA }}
         run: |
           revision() {
-            kubectl --namespace "$NAMESPACE" get "deployment/$1" \
-              --output jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}' \
-              2> /dev/null || true
+            kubectl --namespace "$NAMESPACE" get "deployment/$1" --ignore-not-found \
+              --output jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}'
           }
-          echo "web_revision=$(revision web)" >> "$GITHUB_OUTPUT"
-          echo "mcp_revision=$(revision mcp)" >> "$GITHUB_OUTPUT"
+          backend_image() {
+            kubectl --namespace "$NAMESPACE" get statefulset/dmozdb --ignore-not-found \
+              --output jsonpath='{.spec.template.spec.containers[0].image}'
+          }
+
+          WEB_REVISION="$(revision web)"
+          MCP_REVISION="$(revision mcp)"
+          BACKEND_BEFORE="$(backend_image)"
+          echo "web_revision=$WEB_REVISION" >> "$GITHUB_OUTPUT"
+          echo "mcp_revision=$MCP_REVISION" >> "$GITHUB_OUTPUT"
 
           cd deployment/overlays/main
           kustomize edit set image \
@@ -233,6 +253,13 @@ jobs:
             "dmozdb-mcp=${REPO_PATH}:${SHA}-mcp"
 
           kubectl apply -k .
+
+          BACKEND_AFTER="$(backend_image)"
+          if [ "$BACKEND_AFTER" = "$BACKEND_BEFORE" ]; then
+            echo "backend_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "backend_changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # web and mcp first: neither waits for the backend (web readiness is the
       # web process alone), so a bad image shows within minutes and is undone
@@ -284,14 +311,18 @@ jobs:
         with:
           deno-version: "2.9.7"
 
-      # Through the public URL, so the ingress is covered too. dmozdb opens its
-      # port before its indexes finish loading, hence the wait on
-      # /healthz/backend and the retries. The budgets are raised to the probe's
-      # own 10 s request timeout: here the question is "does every route
-      # answer", and latency is the search monitor's question.
+      # Through the public URL, so the ingress is covered too. The budgets are
+      # raised to the probe's own 10 s request timeout: here the question is
+      # "does every route answer", and latency is the search monitor's
+      # question. dmozdb opens its port while its facts index is still loading
+      # (up to fifteen minutes without a valid derived snapshot) and a targeted
+      # search answers 503 until it has, so when this deploy changed the
+      # backend image the test is patient: 20 attempts 60 s apart. When the
+      # backend was left alone, 3 attempts 30 s apart.
       - name: Smoke test
         if: steps.order.outputs.superseded != 'true'
         env:
+          BACKEND_CHANGED: ${{ steps.apply.outputs.backend_changed }}
           BASE: https://directory.junaid.guru
           BUDGET_CATEGORIES_MS: "10000"
           BUDGET_CATEGORY_PAGE_MS: "10000"
@@ -304,12 +335,21 @@ jobs:
             --retry 30 --retry-delay 10 --retry-all-errors \
             "${BASE}/healthz/backend"
 
-          for ATTEMPT in 1 2 3; do
+          ATTEMPTS=3
+          PAUSE_S=30
+          if [ "$BACKEND_CHANGED" = "true" ]; then
+            ATTEMPTS=20
+            PAUSE_S=60
+          fi
+
+          for ATTEMPT in $(seq 1 "$ATTEMPTS"); do
             if deno run --allow-net --allow-env --no-config web/scripts/search-probe.ts; then
               exit 0
             fi
-            echo "::warning::smoke test attempt ${ATTEMPT} failed"
-            sleep 30
+            echo "::warning::smoke test attempt ${ATTEMPT} of ${ATTEMPTS} failed"
+            if [ "$ATTEMPT" -lt "$ATTEMPTS" ]; then
+              sleep "$PAUSE_S"
+            fi
           done
 
           echo "::error::smoke test failed; the new images are still running and main still names the previous ones"

@@ -110,7 +110,8 @@ namespace itself on every run.
   250m-1500m CPU
 - **Frontend**: 2-4 replicas via HPA at 70% CPU; readiness is the web process
   alone (see [Health endpoints](#health-endpoints)); a rollout adds one pod
-  before it removes one, a pod keeps serving for 10 s after it is told to stop,
+  before it removes one, a pod keeps serving for 10 s after it is told to stop
+  (it does not drain on SIGTERM, so that 10 s is all a request in flight gets),
   and a PodDisruptionBudget keeps one pod through a node drain
 - **denokv**: one replica, pinned by image digest; change the digest on purpose
 - **MCP**: one replica deliberately; the transport is session-oriented with no
@@ -131,7 +132,9 @@ time and a running one is never cancelled. The job does this, in order:
    revision that was serving before the apply, and the job fails.
 4. Waits up to 40 minutes for `statefulset/dmozdb`. This returns at once when the backend tag did not change.
 5. Smoke-tests the public site: waits for `/healthz/backend`, then runs `web/scripts/search-probe.ts` with the
-   latency budgets raised, so it fails only on a response that is not 2xx or takes over 10 s.
+   latency budgets raised, so it fails only on a response that is not 2xx or takes over 10 s. It retries 3 times
+   30 s apart, or 20 times 60 s apart when this deploy changed the backend image, because a restarted dmozdb
+   answers `503` to some searches until its facts index has loaded.
 6. Commits the image tags to `main` with `[skip ci]`. `main` therefore names the last deploy that passed every
    step above, not the last one attempted.
 
@@ -160,7 +163,7 @@ Both are served by the frontend.
 | Path               | Answers for                                   | Used by                                                  |
 |--------------------|-----------------------------------------------|----------------------------------------------------------|
 | `/healthz`         | The web process only; it never calls dmozdb   | The web startup and readiness probes                     |
-| `/healthz/backend` | One root-category read from dmozdb within 2 s, on a connection of its own; `503` when that fails | The deploy smoke test and the search monitor |
+| `/healthz/backend` | One root-category read from dmozdb within 2 s, over the frontend's shared client; `503` when that fails. The answer is shared for 2 s, so a burst of requests costs the backend one read | The deploy smoke test and the search monitor |
 
 The probes use `/healthz` so that a dmozdb restart does not take the web pods out of the ingress or crash-loop new
 ones; pages show "directory service unavailable" until the backend is back. `/healthz/backend` turning `200` means

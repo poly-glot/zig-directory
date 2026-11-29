@@ -1,20 +1,48 @@
-import { DmozClient } from "./dmoz-client.ts";
+import { getClient } from "./dmoz-client.ts";
 
 export const BACKEND_HEALTH_BUDGET_MS = 2_000;
+export const BACKEND_HEALTH_SHARE_MS = 2_000;
 
-export async function backendAnswers(
-  host?: string,
-  port?: number,
-  budgetMs: number = BACKEND_HEALTH_BUDGET_MS,
+interface SharedAnswer {
+  answer: Promise<boolean>;
+  startedAt: number;
+}
+
+async function answersWithin(
+  read: () => Promise<unknown>,
+  budgetMs: number,
 ): Promise<boolean> {
-  const client = new DmozClient(host, port, budgetMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("over budget")), budgetMs);
+  });
 
   try {
-    await client.listRootCategories(0, 1);
+    await Promise.race([read(), budget]);
     return true;
   } catch {
     return false;
   } finally {
-    client.close();
+    clearTimeout(timer);
   }
 }
+
+export function sharedBackendHealth(
+  read: () => Promise<unknown>,
+  budgetMs: number = BACKEND_HEALTH_BUDGET_MS,
+  shareMs: number = BACKEND_HEALTH_SHARE_MS,
+): () => Promise<boolean> {
+  let shared: SharedAnswer | undefined;
+
+  return () => {
+    const now = Date.now();
+    if (shared && now - shared.startedAt < shareMs) return shared.answer;
+
+    shared = { answer: answersWithin(read, budgetMs), startedAt: now };
+    return shared.answer;
+  };
+}
+
+export const backendAnswers = sharedBackendHealth(() =>
+  getClient().listRootCategories(0, 1)
+);

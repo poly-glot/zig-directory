@@ -26,8 +26,8 @@ spec:
       # service-link env var; the frontend sets DMOZDB_PORT itself, so disable
       # the legacy links to avoid the clobber.
       enableServiceLinks: false
-      # preStop holds the pod for 10 s, then SIGTERM leaves 30 s for requests
-      # in flight.
+      # Must exceed the 10 s preStop below, or the kubelet cuts the sleep short.
+      # The time after it buys nothing today: see the preStop comment.
       terminationGracePeriodSeconds: 40
       # Spread replicas across both nodes when possible so a node loss doesn't
       # take the whole frontend down.
@@ -103,9 +103,14 @@ spec:
             periodSeconds: 15
             failureThreshold: 3
           # The pod keeps serving for 10 s after it is marked Terminating, the
-          # time Traefik needs to notice the endpoint is gone; SIGTERM comes
-          # after. The runtime image is debian:bookworm-slim, which has
-          # /bin/sleep.
+          # time Traefik needs to notice the endpoint is gone. That sleep is the
+          # only thing protecting requests in flight: Fresh's generated
+          # _fresh/compiled-entry.js calls Deno.serve() with no abort signal and
+          # keeps no handle to the server, and nothing listens for SIGTERM, so
+          # the process exits the moment the signal arrives and a request still
+          # running then is cut. A request must therefore finish inside the
+          # 10 s. Draining on SIGTERM needs an entry file of our own. The
+          # runtime image is debian:bookworm-slim, which has /bin/sleep.
           lifecycle:
             preStop:
               exec:

@@ -53,6 +53,9 @@ Deno.test("cd serialises deploys and refuses to deploy an older commit over a ne
   assertEquals(cd.jobs.cd.concurrency["cancel-in-progress"], false);
 
   const order = stepIndex(cd.jobs.cd, "merge-base --is-ancestor");
+  const orderRun = String(cd.jobs.cd.steps[order].run);
+  assert(orderRun.includes("--ignore-not-found"));
+  assert(!orderRun.includes("|| true"));
   const apply = stepIndex(cd.jobs.cd, "kubectl apply -k");
   assert(order < apply);
 
@@ -81,6 +84,12 @@ Deno.test("cd waits for web and mcp, then dmozdb, then smoke-tests, and only the
   assert(frontendsRun.includes('rollout undo "deployment/$NAME"'));
   assert(String(job.steps[backend].run).includes("--timeout=40m"));
   assert(String(job.steps[smoke].run).includes("/healthz/backend"));
+  assert(String(job.steps[apply].run).includes("backend_changed=true"));
+  assertEquals(
+    job.steps[smoke].env.BACKEND_CHANGED,
+    "${{ steps.apply.outputs.backend_changed }}",
+  );
+  assert(String(job.steps[smoke].run).includes("ATTEMPTS=20"));
 
   const commits = (job.steps as Document[]).filter((step) =>
     String(step.run ?? "").includes("git commit")
