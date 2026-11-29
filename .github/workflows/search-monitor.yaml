@@ -1,9 +1,12 @@
 name: "Search monitor"
 
-# Runs the fixed latency probe against production twice an hour. A run fails
-# when a probe is not a 200 or a path's p95 is over its budget, and GitHub
-# mails the failure to the repository owner. The probe set is fixed and cheap
-# on purpose: a monitor must never be able to send an expensive query.
+# Runs the fixed probe against production twice an hour: the reviewed search
+# queries, the home page, one category page and /healthz/backend. A run fails
+# when a response is not 2xx, a request takes over 10 s, or a path's p95 is
+# over its budget. A failing run opens the issue "Search monitor failing", or
+# comments on it when it is already open; the first passing run after that
+# comments and closes it. The probe set is fixed and cheap on purpose: a
+# monitor must never be able to send an expensive query.
 on:
   schedule:
     - cron: "7,37 * * * *"
@@ -20,7 +23,17 @@ jobs:
   probe:
     name: search latency probe
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    # 34 requests at the probe's 10 s timeout is under six minutes, so the job
+    # always outlives the probe and reaches the reporting steps.
+    timeout-minutes: 10
+    env:
+      GH_REPO: ${{ github.repository }}
+      ISSUE_TITLE: "Search monitor failing"
+      PROBE_OUTPUT: ${{ runner.temp }}/search-probe.txt
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Check out code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -31,4 +44,46 @@ jobs:
           deno-version: "2.9.7"
 
       - name: Probe production search
-        run: deno run --allow-net --allow-env --no-config web/scripts/search-probe.ts
+        id: probe
+        run: |
+          STATUS=0
+          deno run --allow-net --allow-env --no-config web/scripts/search-probe.ts \
+            > "$PROBE_OUTPUT" 2>&1 || STATUS="$?"
+          cat "$PROBE_OUTPUT"
+          exit "$STATUS"
+
+      # The probe output only ever travels as a file: it is never placed on a
+      # command line or expanded by the shell.
+      - name: Report the failure on the issue
+        if: failure() && steps.probe.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BODY="${RUNNER_TEMP}/search-monitor-body.md"
+          {
+            printf 'The search monitor failed: %s\n\n' "$RUN_URL"
+            printf '```\n'
+            head --bytes=50000 "$PROBE_OUTPUT"
+            printf '\n```\n'
+          } > "$BODY"
+
+          ISSUE="$(gh issue list --state open --limit 200 --json number,title \
+            --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')"
+
+          if [ -n "$ISSUE" ]; then
+            gh issue comment "$ISSUE" --body-file "$BODY"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file "$BODY"
+          fi
+
+      - name: Close the issue on recovery
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ISSUE="$(gh issue list --state open --limit 200 --json number,title \
+            --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')"
+
+          if [ -n "$ISSUE" ]; then
+            gh issue close "$ISSUE" --comment "Recovered: the search monitor passed again in ${RUN_URL}"
+          fi
