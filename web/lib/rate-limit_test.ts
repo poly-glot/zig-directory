@@ -59,7 +59,7 @@ Deno.test("behind the shared gateway each action is keyed on the site and its su
     "site:all:600/10m",
     "subject:s:10/10m",
   ]);
-  assertEquals(keysOf("register", NAT_GATEWAY), ["site:all:300/60m"]);
+  assertEquals(keysOf("register", NAT_GATEWAY), ["site:all:2000/60m"]);
   assertEquals(keysOf("clientRegistration", NAT_GATEWAY), [
     "site:all:300/60m",
   ]);
@@ -84,7 +84,7 @@ Deno.test("a public address adds its own key to every auth action", () => {
     `address:${PUBLIC_ADDRESS}:10/10m`,
   ]);
   assertEquals(keysOf("register", PUBLIC_ADDRESS), [
-    "site:all:300/60m",
+    "site:all:2000/60m",
     `address:${PUBLIC_ADDRESS}:10/60m`,
   ]);
   assertEquals(keysOf("clientRegistration", PUBLIC_ADDRESS), [

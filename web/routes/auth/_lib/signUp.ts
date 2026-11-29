@@ -3,6 +3,7 @@ import { isHumanPaced } from "../../../lib/form-stamp.ts";
 import {
   clientAddress,
   consumeAttempt,
+  refundAttempt,
   retryAfterHeader,
 } from "../../../lib/rate-limit.ts";
 import { createSession } from "../../../lib/session.ts";
@@ -108,13 +109,17 @@ export async function signUp(
   const { email, username, displayName } = values;
   const password = form.get("password")!.toString();
 
-  try {
-    const user = await createUser(email!, username!, password);
-    if (displayName) await updateUser(user.id, { displayName });
+  const user = await createUser(email!, username!, password).catch(
+    async (e) => {
+      await refundAttempt(verdict);
 
-    const { cookie } = await createSession(user.id, req);
-    return signedUp(cookie);
-  } catch (e) {
-    return { errors: creationErrors(e), values };
-  }
+      return { errors: creationErrors(e), values };
+    },
+  );
+  if ("errors" in user) return user;
+
+  if (displayName) await updateUser(user.id, { displayName });
+
+  const { cookie } = await createSession(user.id, req);
+  return signedUp(cookie);
 }

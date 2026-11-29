@@ -1,10 +1,5 @@
 import { define } from "../../utils.ts";
-import {
-  authenticateUser,
-  createUser,
-  updateUser,
-  type User,
-} from "../../lib/kv-users.ts";
+import { authenticateUser, type User } from "../../lib/kv-users.ts";
 import {
   createSession,
   destroySession,
@@ -62,41 +57,6 @@ export const handler = define.handlers({
         await refundAttempt(verdict);
         const { cookie } = await createSession(user.id, ctx.req);
         return json({ user: sanitize(user) }, 200, { "Set-Cookie": cookie });
-      }
-
-      case "register": {
-        const { email, username, password, displayName } = body;
-        if (!email || !username || !password) {
-          return json(
-            { error: "Email, username, and password are required" },
-            400,
-          );
-        }
-        if (password.length < 8) {
-          return json({ error: "Password must be at least 8 characters" }, 400);
-        }
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-          return json({ error: "Invalid email format" }, 400);
-        }
-        const verdict = await consumeAttempt("register", { address });
-        if (!verdict.allowed) {
-          return json(
-            { error: "Too many accounts created" },
-            429,
-            retryAfterHeader(verdict),
-          );
-        }
-        try {
-          const user = await createUser(email, username, password);
-          if (displayName) {
-            await updateUser(user.id, { displayName });
-            user.displayName = displayName;
-          }
-          const { cookie } = await createSession(user.id, ctx.req);
-          return json({ user: sanitize(user) }, 201, { "Set-Cookie": cookie });
-        } catch (err) {
-          return json({ error: (err as Error).message }, 409);
-        }
       }
 
       case "logout": {

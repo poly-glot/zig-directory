@@ -24,7 +24,7 @@ export const RATE_LIMITS = {
     { scope: "address", attemptsMax: 10, windowMs: 10 * MINUTE_MS },
   ],
   register: [
-    { scope: "site", attemptsMax: 300, windowMs: HOUR_MS },
+    { scope: "site", attemptsMax: 2000, windowMs: HOUR_MS },
     { scope: "address", attemptsMax: 10, windowMs: HOUR_MS },
   ],
   clientRegistration: [

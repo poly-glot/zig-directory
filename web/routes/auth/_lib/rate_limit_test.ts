@@ -1,7 +1,7 @@
 import { assertEquals } from "jsr:@std/assert@^1";
 import { assert } from "jsr:@std/assert@^1";
 import { issueFormStamp } from "../../../lib/form-stamp.ts";
-import { createUser, getUserByEmail } from "../../../lib/kv-users.ts";
+import { createUser, getKv, getUserByEmail } from "../../../lib/kv-users.ts";
 import {
   type LimitScope,
   RATE_LIMITS,
@@ -235,5 +235,37 @@ Deno.test({
     } finally {
       Deno.env.delete(SIGNING_SECRET);
     }
+  },
+});
+
+Deno.test({
+  ...kvTest,
+  name: "a sign-up that creates no account does not spend the ceiling",
+  async fn() {
+    const kv = await getKv();
+    const { windowMs } = RATE_LIMITS.register[0];
+    const window = Math.floor(Date.now() / windowMs);
+    const site = ["rate_limit", "register", "site", "all", windowMs, window];
+    const spent = async () => {
+      const [taken, returned] = await kv.getMany<[Deno.KvU64, Deno.KvU64]>([
+        [...site, "taken"],
+        [...site, "returned"],
+      ]);
+
+      return (taken.value?.value ?? 0n) - (returned.value?.value ?? 0n);
+    };
+
+    const before = await spent();
+    const created = await signUpWith({
+      email: "first@example.com",
+      username: "firstcomer",
+    }) as Response;
+    assertEquals(created.status, 303);
+    assertEquals(await spent(), before + 1n);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await signUpWith({ email: "first@example.com", username: "other" });
+    }
+    assertEquals(await spent(), before + 1n);
   },
 });
