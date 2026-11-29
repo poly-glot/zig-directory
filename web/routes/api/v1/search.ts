@@ -1,9 +1,10 @@
 import { define } from "../../../utils.ts";
-import { getClient, SEARCH_QUERY_MAX_CHARS } from "../../../lib/dmoz-client.ts";
+import {
+  SEARCH_QUERY_MAX_CHARS,
+  type SearchScope,
+} from "../../../lib/dmoz-client.ts";
 import { categoryPath } from "../../../lib/format.ts";
-import { embedQuery } from "../../../lib/embedder.ts";
-import { rankedQuery } from "../../search/_lib/targets.ts";
-import { logSearch, stopwatch } from "../../../lib/timing.ts";
+import { rankedSearch } from "../../search/_lib/searchPage.ts";
 import {
   badRequest,
   categoryJson,
@@ -13,12 +14,10 @@ import {
   pageSize,
 } from "./_lib/api.ts";
 
-type Scope = "both" | "links" | "categories";
-
 const MIN_QUERY_LENGTH = 2;
 const MATCHED_FIELD = ["title", "url", "description", "semantic"] as const;
 
-function parseScope(raw: string | null): Scope {
+function parseScope(raw: string | null): SearchScope {
   if (raw === "links" || raw === "categories") return raw;
   return "both";
 }
@@ -39,34 +38,13 @@ export const handler = define.handlers({
     if (limit === undefined) return badRequest(PAGE_SIZE_MESSAGE);
 
     try {
-      const client = getClient();
-      const watch = stopwatch();
       const scope = parseScope(searchParams.get("scope"));
-      const ranked = rankedQuery(query);
-      const queryEmbedding = scope === "categories"
-        ? undefined
-        : await watch.time("embed", () => embedQuery(ranked));
-      const result = await watch.time("search", () =>
-        client.search(ranked, {
-          limit,
-          scope,
-          mode: "ranked",
-          capPerSite: true,
-          queryEmbedding,
-        }));
-      const chains = await watch.time("crumbs", () =>
-        client.breadcrumbsByIds([
-          ...result.categories.map((c) => c.id),
-          ...result.links.map((l) => l.categoryId),
-        ]));
-
-      logSearch({
-        query,
-        path: "api",
-        links: result.links.length,
-        categories: result.categories.length,
-        watch,
+      const { found, serverTiming } = await rankedSearch(query, {
+        limit,
+        scope,
       });
+      const { rawResults: result, chains } = found;
+
       return Response.json({
         query,
         categories: result.categories.map((c) =>
@@ -79,7 +57,7 @@ export const handler = define.handlers({
           site: l.site,
           moreFromSite: l.moreFromSite,
         })),
-      }, { headers: { "Server-Timing": watch.serverTiming() } });
+      }, serverTiming ? { headers: { "Server-Timing": serverTiming } } : {});
     } catch (e) {
       return errorResponse(e);
     }

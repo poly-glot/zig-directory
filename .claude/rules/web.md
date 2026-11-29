@@ -83,14 +83,41 @@ dmozdb answers about 10 requests a second on the full store, and a home page cos
 | Search results | `routes/search/_lib/searchPage.ts` | query, `plain`, `literal`, `after` | 2 min | 30 min | 300 |
 | Query embeddings | `lib/embedder.ts` | ranked query text | none | none | 1,000 |
 | 404 suggestions | `lib/not-found-data.ts` | one | 5 min | 6 h | 1 |
+| Entry categories | `lib/entry-categories.ts` | one | 60 s | 1 h | 1 |
+| Category browse | `routes/category/_lib/categoryPage.ts` | path | 60 s | 1 h | 2,000 |
+| Ranked search | `routes/search/_lib/searchPage.ts` | ranked query text, limit, scope | 2 min | 30 min | 300 |
+| API answers | `routes/api/v1/_lib/api.ts` | route, validated arguments | per route | per route | 1,000 |
 
-- DO: **Cache only what every visitor sees alike.** These loaders use the list calls that default to approved links and never read `ctx.state`. The header, the footer, the link page (it has a per-viewer visibility check), admin, dashboard, submit and `/api` are not cached.
+- DO: **Cache only what every visitor sees alike.** These loaders use the list calls that default to approved links and never read `ctx.state`. The header, the footer, the link page (it has a per-viewer visibility check), admin, dashboard, submit, `/api/auth`, `/api/category-children` and every route that reads a bearer token are not cached.
 - NEVER: **Put `state.user`, a role or a non-approved link behind `cached`.** The value is handed to the next visitor as it is.
 - DO: **Key by what changes the backend answer, and shape the rest per request.** `sort` and `tag` on a category page and `sort`, `cat` and `year` on a search reorder or filter rows already held, so they are applied after the cache and cannot multiply its keys. Every page past the offset cap shares one key.
 - DO: **Throw for an outcome that must not be stored.** An unknown category, a "too broad" search, a query the page refuses, and neighbours or link facts that are still loading all throw out of the loader; returning an empty value would pin it for a whole ttl.
 - DO: **Name the errors that are an answer, with `isAuthoritative`.** A category the backend no longer has is a fact, not an outage: the category cache passes the same `NotFound`/`Invalid` test the page uses for 404, so a failed refresh with that error drops the stale entry and the next request is a 404. Without it a deleted or moved category kept answering 200 for the whole stale window.
 - DO: **Refuse to store a degraded value, with `isStorable`.** The home and category loaders tolerate a failed sub-call (stats, category names, the children of Top) and report `degraded`. A degraded value goes to the caller that loaded it when there is nothing stale, otherwise the stale entry is served; it is never stored, so one backend blip cannot pin a half-empty page for a ttl.
 - DO: **Accept the trade-off knowingly.** An approved, edited or removed link can take up to the ttl to show, per pod, and up to `staleMs` while the backend is failing. Nothing invalidates an entry early.
+
+### Public read API (`web/routes/api/v1/`)
+
+The MCP server and the country-facets island call the `GET` routes under `/api/v1`, and each call went to the backend. Their answers are the same for every caller, so they are cached; `POST /api/v1/links/[id]/status` verifies a bearer token and a role and is not.
+
+- DO: **Read the data a page already holds from the page's cache.** One piece of data has one cache:
+  - the entry categories (`/api/v1/browse` with no path, and the home bundle);
+  - a category's browse result (`/api/v1/browse?path=`, the category a `neighbours` or `links/query` call names, and the category listing);
+  - a ranked search (`/api/v1/search`, and the ranked half of a search page: the same entry when the API asks for 50 results in both scopes).
+- DO: **Let the page loader write and the API read.** A page loader calls `DataCache.refreshed`, which always loads and stores, so a page load does exactly the backend calls it did before and its freshness rules above are unchanged. The API calls `cached`. A page view therefore warms the API; an API call does not shorten or lengthen what a page serves.
+- Answers no page holds (a cursor page of `categories/[id]/links`, `neighbours`, `links/query`) go through `cachedAnswer` in `_lib/api.ts`: one LRU of 1,000 entries keyed by the route and its validated arguments. Listings are fresh for 60 s and served stale for 1 h, link facts 2 min and 30 min, neighbours 30 min and 6 h.
+
+| Route | Cache | Key |
+| --- | --- | --- |
+| `browse` | entry categories, category browse | path |
+| `search` | ranked search | ranked query text, limit, scope |
+| `categories/[id]/links` | API answers | id, `after_id`, limit |
+| `neighbours` | API answers (and category browse for `kind=category`) | kind, name or path, limit |
+| `links/query` | API answers (and category browse for `category`) | every validated argument |
+
+- DO: **Validate before the cache and throw inside it.** Every 400 is decided before a key is built, so only bounded, canonical arguments become keys, and a key over 512 characters is not cached at all. Inside a loader an unknown category throws `CategoryMissing` and facts that are still loading throw `StillLoading`; `errorResponse` turns them into the same 404 and 503 bodies as before. Nothing thrown is stored, and an error that maps to a 4xx is authoritative: it drops the stale entry.
+- A miss builds the response from the same object as before, so status and body are unchanged. `Server-Timing` on `/api/v1/search` carries the stage times only on the call that loaded; a search answered from the cache writes no search log line, like the page.
+
 - The loaders live in `_lib/*.ts` and `lib/*.ts`, not in the route files, because a route file imports CSS modules and `deno test` cannot load those. For the same reason these modules take shared types from `lib/types.ts` and `routes/category/_lib/types.ts`, never from a component file.
 
 ## Status codes and crawlers

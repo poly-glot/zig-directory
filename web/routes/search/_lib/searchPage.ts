@@ -9,6 +9,7 @@ import {
   SEARCH_QUERY_MAX_CHARS,
   type SearchLink,
   type SearchResult,
+  type SearchScope,
   Status,
 } from "../../../lib/dmoz-client.ts";
 import { embedQuery } from "../../../lib/embedder.ts";
@@ -85,9 +86,19 @@ export interface SearchData {
   filtered?: Filtered;
 }
 
-interface Ranked {
+export interface Ranked {
   rawResults: SearchResult;
   chains: Map<number, Crumb[]>;
+}
+
+export interface RankedAsk {
+  limit: number;
+  scope: SearchScope;
+}
+
+export interface RankedAnswer {
+  found: Ranked;
+  serverTiming?: string;
 }
 
 type Found = { filtered: Filtered } | Ranked;
@@ -99,10 +110,12 @@ class SearchRefusal extends Error {
 }
 
 const RANKED_LIMIT = 50;
+const PAGE_RANKED_ASK: RankedAsk = { limit: RANKED_LIMIT, scope: "both" };
 const SEARCH_CACHE_ENTRIES = 300;
 const SEARCH_FRESHNESS: CacheOptions = { ttlMs: 120_000, staleMs: 1_800_000 };
 
 const searchCache = new DataCache<Found>(SEARCH_CACHE_ENTRIES);
+const rankedCache = new DataCache<Ranked>(SEARCH_CACHE_ENTRIES);
 
 function emptyFacets(q: string, sort: Sort, cat: number, year: number): Facets {
   return {
@@ -302,13 +315,19 @@ async function loadTargeted(
   };
 }
 
-async function loadRanked(q: string, watch: Stopwatch): Promise<Ranked> {
+async function loadRanked(
+  ranked: string,
+  ask: RankedAsk,
+  watch: Stopwatch,
+): Promise<Ranked> {
   const client = getClient();
-  const ranked = rankedQuery(q);
-  const queryEmbedding = await watch.time("embed", () => embedQuery(ranked));
+  const queryEmbedding = ask.scope === "categories"
+    ? undefined
+    : await watch.time("embed", () => embedQuery(ranked));
   const rawResults = await watch.time("search", () =>
     client.search(ranked, {
-      limit: RANKED_LIMIT,
+      limit: ask.limit,
+      scope: ask.scope,
       mode: "ranked",
       capPerSite: true,
       queryEmbedding,
@@ -323,6 +342,39 @@ async function loadRanked(q: string, watch: Stopwatch): Promise<Ranked> {
   );
 
   return { rawResults, chains };
+}
+
+function rankedKey(ranked: string, ask: RankedAsk): string {
+  return JSON.stringify([ranked, ask.limit, ask.scope]);
+}
+
+export async function rankedSearch(
+  q: string,
+  ask: RankedAsk,
+): Promise<RankedAnswer> {
+  const ranked = rankedQuery(q);
+  let serverTiming: string | undefined;
+
+  const found = await rankedCache.cached(
+    rankedKey(ranked, ask),
+    SEARCH_FRESHNESS,
+    async () => {
+      const watch = stopwatch();
+      const loaded = await loadRanked(ranked, ask, watch);
+      logSearch({
+        query: q,
+        path: "api",
+        links: loaded.rawResults.links.length,
+        categories: loaded.rawResults.categories.length,
+        watch,
+      });
+      serverTiming = watch.serverTiming();
+
+      return loaded;
+    },
+  );
+
+  return { found, serverTiming };
 }
 
 function rankedData(
@@ -402,7 +454,12 @@ async function loadSearch(ask: Ask, watch: Stopwatch): Promise<Found> {
     }
   }
 
-  const ranked = await loadRanked(q, watch);
+  const rankedText = rankedQuery(q);
+  const ranked = await rankedCache.refreshed(
+    rankedKey(rankedText, PAGE_RANKED_ASK),
+    SEARCH_FRESHNESS,
+    () => loadRanked(rankedText, PAGE_RANKED_ASK, watch),
+  );
   logSearch({
     query: q,
     path: "ranked",

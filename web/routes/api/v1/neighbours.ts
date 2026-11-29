@@ -10,10 +10,15 @@ import {
 import { categoryPath } from "../../../lib/format.ts";
 import {
   badRequest,
+  cachedAnswer,
+  categoryAt,
   categoryJson,
-  categoryNotFound,
   errorResponse,
+  NEIGHBOURS_ANSWER,
+  StillLoading,
 } from "./_lib/api.ts";
+
+type NamedNeighbourKind = Exclude<NeighbourKind, "category">;
 
 const KINDS: readonly NeighbourKind[] = ["site", "category", "entity"];
 const HOST_SUFFIX = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
@@ -46,6 +51,32 @@ async function categoriesJson(client: DmozClient, neighbours: Neighbour[]) {
   });
 }
 
+async function categoryNeighbours(path: string, limit: number) {
+  const client = getClient();
+  const browsed = await categoryAt(path);
+  const neighbours = await client.neighbours("category", {
+    categoryId: browsed.category.id,
+    limit,
+  });
+  if (!neighbours) throw new StillLoading();
+
+  return await categoriesJson(client, neighbours);
+}
+
+async function namedNeighbours(
+  kind: NamedNeighbourKind,
+  name: string,
+  limit: number,
+) {
+  const neighbours = await getClient().neighbours(kind, { name, limit });
+  if (!neighbours) throw new StillLoading();
+
+  return neighbours.map((neighbour) => ({
+    name: neighbour.label,
+    shared: neighbour.shared,
+  }));
+}
+
 export const handler = define.handlers({
   async GET(ctx) {
     const params = ctx.url.searchParams;
@@ -59,55 +90,30 @@ export const handler = define.handlers({
       return badRequest(`limit must be 1 to ${NEIGHBOURS_MAX}`);
     }
 
+    const name = kind === "site" ? of.toLowerCase() : of;
+    const bytes = new TextEncoder().encode(name).length;
+    if (
+      kind === "site" && (bytes > MAX_HOST_BYTES || !HOST_SUFFIX.test(name))
+    ) {
+      return badRequest("of must be a domain such as imdb.com");
+    }
+    if (kind === "entity" && bytes > MAX_ENTITY_NAME_BYTES) {
+      return badRequest(`of must be at most ${MAX_ENTITY_NAME_BYTES} bytes`);
+    }
+
     try {
-      const client = getClient();
+      const neighbours = await cachedAnswer<unknown[]>(
+        ["neighbours", kind, name, limit],
+        NEIGHBOURS_ANSWER,
+        () =>
+          kind === "category"
+            ? categoryNeighbours(of, limit)
+            : namedNeighbours(kind, name, limit),
+      );
 
-      if (kind === "category") {
-        const browsed = await client.browsePathIfFound(of);
-        if (!browsed) return categoryNotFound(of);
-
-        const neighbours = await client.neighbours(kind, {
-          categoryId: browsed.category.id,
-          limit,
-        });
-        if (!neighbours) return stillLoading();
-        return Response.json({
-          kind,
-          of,
-          neighbours: await categoriesJson(client, neighbours),
-        });
-      }
-
-      const name = kind === "site" ? of.toLowerCase() : of;
-      const bytes = new TextEncoder().encode(name).length;
-      if (
-        kind === "site" && (bytes > MAX_HOST_BYTES || !HOST_SUFFIX.test(name))
-      ) {
-        return badRequest("of must be a domain such as imdb.com");
-      }
-      if (kind === "entity" && bytes > MAX_ENTITY_NAME_BYTES) {
-        return badRequest(`of must be at most ${MAX_ENTITY_NAME_BYTES} bytes`);
-      }
-
-      const neighbours = await client.neighbours(kind, { name, limit });
-      if (!neighbours) return stillLoading();
-      return Response.json({
-        kind,
-        of,
-        neighbours: neighbours.map((neighbour) => ({
-          name: neighbour.label,
-          shared: neighbour.shared,
-        })),
-      });
+      return Response.json({ kind, of, neighbours });
     } catch (e) {
       return errorResponse(e);
     }
   },
 });
-
-function stillLoading(): Response {
-  return Response.json(
-    { error: "link facts are still loading, retry shortly" },
-    { status: 503 },
-  );
-}

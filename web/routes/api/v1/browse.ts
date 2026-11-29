@@ -1,11 +1,10 @@
 import { define } from "../../../utils.ts";
-import { type DmozClient, getClient } from "../../../lib/dmoz-client.ts";
-import { loadEntryCategories } from "../../../lib/entry-categories.ts";
+import { entryCategories } from "../../../lib/entry-categories.ts";
 import { categoryPath } from "../../../lib/format.ts";
-import { categoryJson, categoryNotFound, errorResponse } from "./_lib/api.ts";
+import { categoryAt, categoryJson, errorResponse } from "./_lib/api.ts";
 
-async function browseRoot(client: DmozClient) {
-  const { root, categories } = await loadEntryCategories(client);
+async function browseRoot() {
+  const { root, categories } = await entryCategories();
   const chain = root ? [root] : [];
   return {
     category: root ? categoryJson(root, "") : null,
@@ -17,9 +16,8 @@ async function browseRoot(client: DmozClient) {
   };
 }
 
-async function browseCategory(client: DmozClient, path: string) {
-  const result = await client.browsePathIfFound(path);
-  if (!result) return undefined;
+async function browseCategory(path: string) {
+  const result = await categoryAt(path);
 
   const chain = [...result.ancestors, result.category];
   return {
@@ -37,11 +35,12 @@ async function browseCategory(client: DmozClient, path: string) {
 export const handler = define.handlers({
   async GET(ctx) {
     const path = (ctx.url.searchParams.get("path") ?? "").trim();
-    const client = getClient();
     try {
-      if (path === "") return Response.json(await browseRoot(client));
-      const browsed = await browseCategory(client, path);
-      return browsed ? Response.json(browsed) : categoryNotFound(path);
+      const browsed = path === ""
+        ? await browseRoot()
+        : await browseCategory(path);
+
+      return Response.json(browsed);
     } catch (e) {
       return errorResponse(e);
     }

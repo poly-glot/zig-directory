@@ -57,6 +57,14 @@ export class DataCache<T> {
     return Promise.resolve(entry.value);
   }
 
+  refreshed(
+    key: string,
+    options: CacheOptions<T>,
+    loader: () => Promise<T>,
+  ): Promise<T> {
+    return this.#load(key, options, loader);
+  }
+
   #load(
     key: string,
     options: CacheOptions<T>,

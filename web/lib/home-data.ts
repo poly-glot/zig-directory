@@ -6,7 +6,7 @@ import {
   type Link,
 } from "./dmoz-client.ts";
 import { type CacheOptions, DataCache } from "./data-cache.ts";
-import { loadEntryCategories } from "./entry-categories.ts";
+import { refreshedEntryCategories } from "./entry-categories.ts";
 import { type Rendered, UNAVAILABLE } from "./page-status.ts";
 import type { LinkWithCategory } from "./types.ts";
 
@@ -86,7 +86,7 @@ async function loadStatsSafe(client: DmozClient): Promise<DbStats | null> {
 
 async function loadHomepage(): Promise<LoadedHome> {
   const client = getClient();
-  const entry = await loadEntryCategories(client);
+  const entry = await refreshedEntryCategories(client);
   const { links } = await client.listAllLinks({ limit: FEATURED_LINKS });
   const featured = await annotateLinks(client, links);
   const dbStats = await loadStatsSafe(client);
