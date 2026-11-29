@@ -1,6 +1,13 @@
 import { App } from "fresh";
 import { withSecurityHeaders } from "./security-headers.ts";
 
+function malformedUrl(): Response {
+  return new Response("Malformed percent-encoding in the URL", {
+    status: 400,
+    headers: { "content-type": "text/plain" },
+  });
+}
+
 export class PublicApp<State> extends App<State> {
   override handler(): (
     request: Request,
@@ -10,15 +17,11 @@ export class PublicApp<State> extends App<State> {
 
     return async (request, info) => {
       try {
-        return await handle(request, info);
+        return withSecurityHeaders(await handle(request, info));
       } catch (e) {
         if (!(e instanceof URIError)) throw e;
-        return withSecurityHeaders(
-          new Response("Malformed percent-encoding in the URL", {
-            status: 400,
-            headers: { "content-type": "text/plain" },
-          }),
-        );
+
+        return withSecurityHeaders(malformedUrl());
       }
     };
   }
