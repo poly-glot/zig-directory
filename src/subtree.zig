@@ -1,6 +1,8 @@
 //! Subtree walks over the parent-child index: an explicit queue bounded by descendants_max
 //! collects a root's descendants without recursion, and a per-root cache keeps the descendant
-//! lists and link totals of the roots that browse requests hit repeatedly.
+//! lists of the roots that browse requests hit repeatedly. The cache holds category ids and
+//! nothing about links, so only category writes invalidate it: walking a large root again
+//! takes seconds on the full store, which every link write used to cost the next reader.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -111,6 +113,8 @@ pub const SubtreeCache = struct {
         assert(self.ids_cached <= cached_ids_max);
     }
 
+    /// For every write that adds, removes or moves a category. A link write changes no
+    /// descendant list and must leave the cache alone.
     pub fn invalidate_all(self: *SubtreeCache) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -377,4 +381,70 @@ test "the subtree cache holds at most cached_ids_max ids" {
     }
     try std.testing.expect(cache.descendants.count() < 5);
     try std.testing.expect(cache.descendants.contains(5));
+}
+
+// Goal: the cache survives every kind of link write and is dropped by a category write, since
+// it holds category ids only. Method: cache the descendants of Top, then create, edit, approve,
+// move and delete a link and expect the same generation and the cached list each time; then
+// create a category and expect a new generation and an empty cache.
+test "the subtree cache survives link writes and is dropped by a category write" {
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    var db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+    const ops = @import("operations/operations.zig");
+
+    const top = try ops.create_category(
+        db,
+        0,
+        .{ .name = "Top", .slug = "top", .description = "" },
+    );
+    const arts = try ops.create_category(
+        db,
+        top,
+        .{ .name = "Arts", .slug = "arts", .description = "" },
+    );
+    const film = try ops.create_category(
+        db,
+        arts,
+        .{ .name = "Film", .slug = "film", .description = "" },
+    );
+    try db.drain_one_memtable(db.memtable_cat_by_parent(), db.cat_by_parent());
+
+    const walked = try collect_descendants_cached(
+        db.cat_by_parent(),
+        top,
+        &db.subtree_cache,
+        std.testing.allocator,
+        db.subtree_cache.generation_now(),
+    );
+    defer std.testing.allocator.free(walked);
+    try std.testing.expectEqualSlices(u64, &.{ top, arts, film }, walked);
+    const generation = db.subtree_cache.generation_now();
+
+    const link = try ops.create_link(
+        db,
+        arts,
+        .{ .url = "http://one.tripod.com/", .title = "One", .description = "" },
+    );
+    try expect_cached(db, top, generation);
+    try ops.update_link(db, link, null, "Uno", null);
+    try expect_cached(db, top, generation);
+    try ops.update_link_status(db, link, @intFromEnum(schema.LinkStatus.approved));
+    try expect_cached(db, top, generation);
+    try ops.move_link(db, .{ .id = link, .new_parent_id = film });
+    try expect_cached(db, top, generation);
+    try ops.delete_link(db, link);
+    try expect_cached(db, top, generation);
+
+    _ = try ops.create_category(db, film, .{ .name = "Noir", .slug = "noir", .description = "" });
+    try std.testing.expect(db.subtree_cache.generation_now() != generation);
+    try std.testing.expectEqual(@as(u32, 0), db.subtree_cache.descendants.count());
+}
+
+fn expect_cached(db: *Directory, root: u64, generation: Generation) !void {
+    assert(root != 0);
+    try std.testing.expectEqual(generation, db.subtree_cache.generation_now());
+    try std.testing.expectEqual(@as(u32, 1), db.subtree_cache.descendants.count());
+    try std.testing.expect(db.subtree_cache.descendants.contains(root));
 }
