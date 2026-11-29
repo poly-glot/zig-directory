@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 export interface CimdClient {
   clientId: string;
   redirectUris: string[];
@@ -45,6 +47,13 @@ function ipv6IsPrivate(address: string): boolean {
   return (head & 0xff00) === 0xff00;
 }
 
+export function isPublicIpAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 0) return false;
+
+  return family === 6 ? !ipv6IsPrivate(address) : !ipv4IsPrivate(address);
+}
+
 async function resolvesToPublicAddress(hostname: string): Promise<boolean> {
   if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname) || hostname.includes(":")) {
     return false;
@@ -59,9 +68,7 @@ async function resolvesToPublicAddress(hostname: string): Promise<boolean> {
   );
   if (addresses.length === 0) return false;
 
-  return addresses.every((address) =>
-    address.includes(":") ? !ipv6IsPrivate(address) : !ipv4IsPrivate(address)
-  );
+  return addresses.every(isPublicIpAddress);
 }
 
 async function validateDocumentUrl(clientId: string): Promise<URL | null> {

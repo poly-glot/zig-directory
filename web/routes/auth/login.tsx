@@ -2,9 +2,11 @@ import { page } from "fresh";
 import { define } from "../../utils.ts";
 import { authenticateUser } from "../../lib/kv-users.ts";
 import {
+  accountSubject,
   clientAddress,
   consumeAttempt,
   refundAttempt,
+  retryAfterHeader,
 } from "../../lib/rate-limit.ts";
 import { createSession } from "../../lib/session.ts";
 import Eyebrow from "../../components/common/Eyebrow/Eyebrow.tsx";
@@ -39,15 +41,19 @@ export const handler = define.handlers<Data>({
       });
     }
 
-    const address = clientAddress(ctx.req, ctx.info);
-    if (!(await consumeAttempt("login", address))) {
+    const source = {
+      address: clientAddress(ctx.req, ctx.info),
+      subject: accountSubject(email),
+    };
+    const verdict = await consumeAttempt("login", source);
+    if (!verdict.allowed) {
       return page(
         {
           error: "Too many sign-in attempts. Try again later.",
           email,
           redirect,
         },
-        { status: 429 },
+        { status: 429, headers: retryAfterHeader(verdict) },
       );
     }
 
@@ -56,7 +62,7 @@ export const handler = define.handlers<Data>({
       return page({ error: "Invalid email or password", email, redirect });
     }
 
-    await refundAttempt("login", address);
+    await refundAttempt("login", source);
 
     const { cookie } = await createSession(user.id, ctx.req);
     return new Response(null, {

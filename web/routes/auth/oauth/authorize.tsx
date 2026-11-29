@@ -7,7 +7,11 @@ import {
   redirectUriMatches,
   resolveClient,
 } from "../../../lib/oauth.ts";
-import { clientAddress, consumeAttempt } from "../../../lib/rate-limit.ts";
+import {
+  clientAddress,
+  consumeAttempt,
+  retryAfterHeader,
+} from "../../../lib/rate-limit.ts";
 import { oauthError } from "./_lib/errors.ts";
 
 interface Data {
@@ -45,10 +49,19 @@ async function resolveClientAndRedirect(
 ): Promise<
   { ok: true; client: OAuthClient } | { ok: false; response: Response }
 > {
-  if (!(await consumeAttempt("authorize", address))) {
+  const verdict = await consumeAttempt("authorize", {
+    address,
+    subject: clientId,
+  });
+  if (!verdict.allowed) {
     return {
       ok: false,
-      response: oauthError("temporarily_unavailable", "Too many requests", 429),
+      response: oauthError(
+        "temporarily_unavailable",
+        "Too many requests",
+        429,
+        retryAfterHeader(verdict),
+      ),
     };
   }
 

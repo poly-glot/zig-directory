@@ -77,3 +77,11 @@
     padding: 32px 24px;
   }
 }
+
+.decoy {
+  height: 1px;
+  left: -9999px;
+  overflow: hidden;
+  position: absolute;
+  width: 1px;
+}

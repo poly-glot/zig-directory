@@ -14,6 +14,8 @@ Deno.env.set("KV_PATH", ":memory:");
 Deno.env.set("MCP_RESOURCE_URL", "https://directory.example/mcp");
 
 const kvTest = { sanitizeResources: false };
+const CLIENT_LOOKUPS_MAX =
+  RATE_LIMITS.authorize.find((rule) => rule.scope === "subject")!.attemptsMax;
 
 function authorizeRequest(clientId: string, query: string): Request {
   return new Request(
@@ -131,13 +133,13 @@ Deno.test({
 
 Deno.test({
   ...kvTest,
-  name: "authorize limits client lookups per address before sign-in",
+  name: "authorize limits lookups of one client id before sign-in",
   async fn() {
     const lookup = () =>
       contextFor(
         authorizeRequest("unregistered-client", ""),
         null,
-        "198.51.100.9",
+        "10.244.0.1",
       );
     const statusOf = async (method: string) => {
       const response = await callHandler(handler, method, lookup()) as Response;
@@ -147,7 +149,7 @@ Deno.test({
 
     for (
       let attempt = 0;
-      attempt < RATE_LIMITS.authorize.attemptsMax;
+      attempt < CLIENT_LOOKUPS_MAX;
       attempt++
     ) {
       assertEquals(await statusOf("GET"), 400);

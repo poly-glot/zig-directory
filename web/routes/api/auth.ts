@@ -11,9 +11,11 @@ import {
   getClearSessionCookie,
 } from "../../lib/session.ts";
 import {
+  accountSubject,
   clientAddress,
   consumeAttempt,
   refundAttempt,
+  retryAfterHeader,
 } from "../../lib/rate-limit.ts";
 
 const sanitize = ({ passwordHash: _, ...user }: User) => user;
@@ -46,12 +48,18 @@ export const handler = define.handlers({
         if (!email || !password) {
           return json({ error: "Email and password are required" }, 400);
         }
-        if (!(await consumeAttempt("login", address))) {
-          return json({ error: "Too many sign-in attempts" }, 429);
+        const source = { address, subject: accountSubject(String(email)) };
+        const verdict = await consumeAttempt("login", source);
+        if (!verdict.allowed) {
+          return json(
+            { error: "Too many sign-in attempts" },
+            429,
+            retryAfterHeader(verdict),
+          );
         }
         const user = await authenticateUser(email, password);
         if (!user) return json({ error: "Invalid email or password" }, 401);
-        await refundAttempt("login", address);
+        await refundAttempt("login", source);
         const { cookie } = await createSession(user.id, ctx.req);
         return json({ user: sanitize(user) }, 200, { "Set-Cookie": cookie });
       }
@@ -70,8 +78,13 @@ export const handler = define.handlers({
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
           return json({ error: "Invalid email format" }, 400);
         }
-        if (!(await consumeAttempt("register", address))) {
-          return json({ error: "Too many accounts created" }, 429);
+        const verdict = await consumeAttempt("register", { address });
+        if (!verdict.allowed) {
+          return json(
+            { error: "Too many accounts created" },
+            429,
+            retryAfterHeader(verdict),
+          );
         }
         try {
           const user = await createUser(email, username, password);

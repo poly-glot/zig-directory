@@ -1,26 +1,155 @@
 import { assert, assertEquals } from "jsr:@std/assert@^1";
 import {
+  accountSubject,
   clientAddress,
   consumeAttempt,
+  isInformativeAddress,
+  limiterKeys,
   RATE_LIMITS,
+  type RateLimitedAction,
   refundAttempt,
 } from "./rate-limit.ts";
 
 Deno.env.set("KV_PATH", ":memory:");
 
 const kvTest = { sanitizeResources: false };
+const NAT_GATEWAY = "10.244.0.1";
+const PUBLIC_ADDRESS = "203.0.113.9";
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const DAY_START = 20_000 * DAY_MS;
+
+function keysOf(action: RateLimitedAction, address: string): string[] {
+  return limiterKeys(action, { address, subject: "s" }).map(({ rule, id }) =>
+    `${rule.scope}:${id}:${rule.attemptsMax}/${rule.windowMs / 60_000}m`
+  );
+}
+
+Deno.test("only a public address is informative", () => {
+  const informative = ["203.0.113.9", "8.8.8.8", "2001:4860:4860::8888"];
+  const shared = [
+    "10.244.0.1",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.1",
+    "127.0.0.1",
+    "169.254.10.10",
+    "100.64.0.1",
+    "0.0.0.0",
+    "::1",
+    "fe80::1",
+    "fd00::1",
+    "::ffff:10.0.0.1",
+    "unknown",
+    "not-an-address:1",
+    "",
+  ];
+
+  for (const address of informative) {
+    assert(isInformativeAddress(address), address);
+  }
+  for (const address of shared) {
+    assertEquals(isInformativeAddress(address), false, address);
+  }
+});
+
+Deno.test("behind the shared gateway each action is keyed on the site and its subject", () => {
+  assertEquals(keysOf("login", NAT_GATEWAY), [
+    "site:all:600/10m",
+    "subject:s:10/10m",
+  ]);
+  assertEquals(keysOf("register", NAT_GATEWAY), ["site:all:300/60m"]);
+  assertEquals(keysOf("clientRegistration", NAT_GATEWAY), [
+    "site:all:300/60m",
+  ]);
+  assertEquals(keysOf("token", NAT_GATEWAY), [
+    "site:all:600/1m",
+    "subject:s:60/1m",
+  ]);
+  assertEquals(keysOf("authorize", NAT_GATEWAY), [
+    "site:all:300/1m",
+    "subject:s:60/1m",
+  ]);
+  assertEquals(keysOf("submission", NAT_GATEWAY), [
+    "subject:s:5/60m",
+    "subject:s:20/1440m",
+  ]);
+});
+
+Deno.test("a public address adds its own key to every auth action", () => {
+  assertEquals(keysOf("login", PUBLIC_ADDRESS), [
+    "site:all:600/10m",
+    "subject:s:10/10m",
+    `address:${PUBLIC_ADDRESS}:10/10m`,
+  ]);
+  assertEquals(keysOf("register", PUBLIC_ADDRESS), [
+    "site:all:300/60m",
+    `address:${PUBLIC_ADDRESS}:10/60m`,
+  ]);
+  assertEquals(keysOf("clientRegistration", PUBLIC_ADDRESS), [
+    "site:all:300/60m",
+    `address:${PUBLIC_ADDRESS}:30/60m`,
+  ]);
+  assertEquals(keysOf("token", PUBLIC_ADDRESS), [
+    "site:all:600/1m",
+    "subject:s:60/1m",
+    `address:${PUBLIC_ADDRESS}:120/1m`,
+  ]);
+  assertEquals(keysOf("authorize", PUBLIC_ADDRESS), [
+    "site:all:300/1m",
+    "subject:s:60/1m",
+    `address:${PUBLIC_ADDRESS}:60/1m`,
+  ]);
+});
+
+Deno.test("a missing subject drops the subject key and a long one is bounded", () => {
+  assertEquals(
+    limiterKeys("authorize", { address: NAT_GATEWAY, subject: "" }).length,
+    1,
+  );
+
+  const [, subject] = limiterKeys("token", { subject: "c".repeat(5000) });
+  assertEquals(subject.id.length, 256);
+});
+
+Deno.test("an account is keyed on its trimmed, lower-cased email", () => {
+  assertEquals(accountSubject("  Ada@Example.COM "), "ada@example.com");
+});
 
 Deno.test({
   ...kvTest,
-  name: "a client gets its window's attempts and no more",
+  name: "one locked account leaves another behind the same address usable",
   async fn() {
-    const { attemptsMax } = RATE_LIMITS.register;
-    for (let attempt = 0; attempt < attemptsMax; attempt++) {
-      assert(await consumeAttempt("register", "198.51.100.1"));
+    const now = DAY_START;
+    const victim = { address: NAT_GATEWAY, subject: "victim@example.com" };
+    const other = { address: NAT_GATEWAY, subject: "other@example.com" };
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      assert((await consumeAttempt("login", victim, now)).allowed);
     }
 
-    assertEquals(await consumeAttempt("register", "198.51.100.1"), false);
-    assert(await consumeAttempt("register", "198.51.100.2"));
+    const refused = await consumeAttempt("login", victim, now);
+    assertEquals(refused, { allowed: false, retryAfterSeconds: 600 });
+    assert((await consumeAttempt("login", other, now)).allowed);
+  },
+});
+
+Deno.test({
+  ...kvTest,
+  name: "a refused attempt gives back what it took from the earlier keys",
+  async fn() {
+    const now = DAY_START + DAY_MS;
+    const client = { address: NAT_GATEWAY, subject: "one-client" };
+
+    for (let attempt = 0; attempt < 60; attempt++) {
+      assert((await consumeAttempt("token", client, now)).allowed);
+    }
+    for (let attempt = 0; attempt < 600; attempt++) {
+      assertEquals((await consumeAttempt("token", client, now)).allowed, false);
+    }
+
+    const another = { address: NAT_GATEWAY, subject: "another-client" };
+    assert((await consumeAttempt("token", another, now)).allowed);
   },
 });
 
@@ -28,14 +157,67 @@ Deno.test({
   ...kvTest,
   name: "a refunded attempt can be used again",
   async fn() {
-    const { attemptsMax } = RATE_LIMITS.login;
-    for (let attempt = 0; attempt < attemptsMax; attempt++) {
-      assert(await consumeAttempt("login", "198.51.100.3"));
+    const now = DAY_START + 2 * DAY_MS;
+    const account = { address: NAT_GATEWAY, subject: "refund@example.com" };
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      assert((await consumeAttempt("login", account, now)).allowed);
     }
 
-    await refundAttempt("login", "198.51.100.3");
-    assert(await consumeAttempt("login", "198.51.100.3"));
-    assertEquals(await consumeAttempt("login", "198.51.100.3"), false);
+    await refundAttempt("login", account, now);
+    assert((await consumeAttempt("login", account, now)).allowed);
+    assertEquals((await consumeAttempt("login", account, now)).allowed, false);
+  },
+});
+
+Deno.test({
+  ...kvTest,
+  name: "the site ceiling refuses everyone once it is spent",
+  async fn() {
+    const now = DAY_START + 3 * DAY_MS;
+    const [site] = RATE_LIMITS.register;
+
+    for (let attempt = 0; attempt < site.attemptsMax; attempt++) {
+      assert(
+        (await consumeAttempt("register", { address: NAT_GATEWAY }, now))
+          .allowed,
+      );
+    }
+
+    assertEquals(
+      await consumeAttempt("register", { address: NAT_GATEWAY }, now),
+      { allowed: false, retryAfterSeconds: 3600 },
+    );
+  },
+});
+
+Deno.test({
+  ...kvTest,
+  name: "a user gets five submissions an hour and twenty a day",
+  async fn() {
+    const user = { subject: "user-1" };
+    const hourOf = (hour: number) => DAY_START + 4 * DAY_MS + hour * HOUR_MS;
+
+    for (let hour = 0; hour < 4; hour++) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        assert(
+          (await consumeAttempt("submission", user, hourOf(hour))).allowed,
+        );
+      }
+    }
+
+    assertEquals(await consumeAttempt("submission", user, hourOf(0)), {
+      allowed: false,
+      retryAfterSeconds: 3600,
+    });
+    assertEquals(await consumeAttempt("submission", user, hourOf(4)), {
+      allowed: false,
+      retryAfterSeconds: 20 * 3600,
+    });
+    assert(
+      (await consumeAttempt("submission", { subject: "user-2" }, hourOf(4)))
+        .allowed,
+    );
   },
 });
 

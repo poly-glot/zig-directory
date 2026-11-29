@@ -92,3 +92,44 @@ dmozdb answers about 10 requests a second on the full store, and a home page cos
 - DO: **Set `ctx.state.robots = NOINDEX_FOLLOW`** on search pages and on a category URL that carries `sort` or `tag`, and put `rel="nofollow"` on links that only re-sort, filter or search (tag chips, search chips and suggestions).
 - A search served from the cache writes no search log line; the access log counts that traffic. A background refresh times itself with its own stopwatch, never the one of the request that triggered it.
 - `warmSearchModels()` in `main.ts` loads the embedder and the query vocabulary at start, so the first search on a new pod does not pay for the model load. It logs a failure and carries on.
+
+## Abuse limits (`web/lib/rate-limit.ts`)
+
+Every request reaches a web pod with `X-Forwarded-For: 10.244.0.1`, the cluster's NAT gateway: the ingress does not preserve client addresses. A limit keyed on that address is one counter for the whole site, so ten failed sign-ins by anyone locked everyone out and the eleventh sign-up in an hour was refused. The address is therefore not a key unless it says something about the client.
+
+- An action is a list of rules in `RATE_LIMITS`, each with a scope, a maximum and a fixed window. `limiterKeys(action, source)` turns them into the counters one attempt touches, and a rule whose scope has no value for this request is left out:
+  - `site` is one counter for everybody, a brake on total volume;
+  - `subject` is whatever identifies the target or the caller without an address: the normalised email for a sign-in, the OAuth `client_id`, the user id for a submission. It is cut to 256 characters because it is caller-supplied and becomes a KV key;
+  - `address` applies only when `isInformativeAddress` says the address is public (not RFC 1918, loopback, link-local, carrier-grade NAT or unparseable). Behind the gateway it never applies; if the ingress ever forwards real client addresses, the per-address limits come back with no code change.
+
+| Action | Key | Limit | Window |
+| --- | --- | --- | --- |
+| `login` | site | 600 | 10 min |
+| `login` | account (trimmed, lower-cased email) | 10 | 10 min |
+| `login` | public address | 10 | 10 min |
+| `register` | site | 300 | 1 h |
+| `register` | public address | 10 | 1 h |
+| `clientRegistration` | site | 300 | 1 h |
+| `clientRegistration` | public address | 30 | 1 h |
+| `token` | site | 600 | 1 min |
+| `token` | `client_id` | 60 | 1 min |
+| `token` | public address | 120 | 1 min |
+| `authorize` | site | 300 | 1 min |
+| `authorize` | `client_id` | 60 | 1 min |
+| `authorize` | public address | 60 | 1 min |
+| `submission` | user id | 5 | 1 h |
+| `submission` | user id | 20 | 1 day |
+
+- A sign-in consumes an attempt before the password is checked and gets it back on success, so only failures count. Ten failures against one account refuse that account's sign-in, right password included, until the window ends, and nobody else's. That lets a stranger lock a known account for ten minutes; it is the price of stopping a guessing run with no address to key on.
+- The site ceilings are sized so real use cannot reach them and a flood still stops: one MCP sign-in is one client registration (none for a client-id-metadata client), two or three `authorize` requests and one `token` request, then one `token` refresh an hour per connected user.
+- DO: **Consume the keys in order and stop at the first refusal.** `consumeAttempt` gives back what it already took from the earlier keys, so a refused caller does not spend the site ceiling, and the site key is first so a flood of made-up subjects stops creating counters once the ceiling is spent.
+- DO: **Send `Retry-After` with every 429,** from `retryAfterHeader(verdict)`: the seconds until the refusing window ends.
+- The counters live in the shared KV store, so the limits hold across pods. Windows are fixed, not sliding: a burst across a boundary can reach twice the limit.
+
+### Sign-up form (`web/routes/auth/_lib/signUp.ts`)
+
+With no per-client key, the register form carries two checks of its own before the site ceiling.
+
+- A decoy field, `referral`, sits in a wrapper that is positioned off-screen, `aria-hidden`, out of the tab order and `autocomplete="off"`. A person never fills it. A submission that does is answered with the same 303 to `/` as a sign-up, without a session cookie, and creates nothing. The name is not one a browser's contact autofill recognises; do not rename it to `website`, `url` or `company`.
+- `lib/form-stamp.ts` signs the render time into the hidden `rendered` field. A submission under 2 s after the render, older than a day, unsigned or forged is answered 400 with the form again and a fresh stamp. The HMAC key is derived with HKDF from `MCP_JWT_PRIVATE_KEY_PEM`, the one secret every pod already shares, under its own `info` label, so no new configuration is needed. Where that variable is unset (local development, tests) no stamp is issued and the timing check is skipped.
+- `POST /api/auth` with `action: "register"` has no form, so it has neither check and relies on the `register` limits alone.
