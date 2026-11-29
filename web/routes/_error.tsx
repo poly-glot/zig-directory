@@ -27,6 +27,7 @@ const COPY = {
 
 export const handler = define.handlers<Data>((ctx) => {
   const status = ctx.error instanceof HttpError ? ctx.error.status : UNEXPECTED;
+  if (status >= UNEXPECTED) console.error("request failed:", ctx.error);
 
   ctx.state.title = status === UNAVAILABLE.status
     ? COPY.unavailable.label

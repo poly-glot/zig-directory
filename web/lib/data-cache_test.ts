@@ -154,3 +154,50 @@ Deno.test("an entry without expiry is loaded once however much time passes", asy
   assertEquals(await cache.cached("k", NEVER_EXPIRES, source.load), 1);
   assertEquals(source.calls(), 1);
 });
+
+Deno.test("an authoritative failure drops the stale entry so the next caller sees it", async () => {
+  const clock = fakeClock();
+  const cache = new DataCache<number>(10, clock.now);
+  let gone = false;
+  const source = counter(() => gone);
+  const options = { ...OPTIONS, isAuthoritative: () => gone };
+
+  await cache.cached("k", options, source.load);
+  gone = true;
+  clock.advance(OPTIONS.ttlMs);
+
+  assertEquals(await cache.cached("k", options, source.load), 1);
+  await settled();
+
+  assertEquals(cache.size, 0);
+  await assertRejects(() => cache.cached("k", options, source.load));
+});
+
+Deno.test("a value that may not be stored reaches its caller but is loaded again next time", async () => {
+  const cache = new DataCache<number>(10, fakeClock().now);
+  const source = counter();
+  const options = { ...OPTIONS, isStorable: (value: number) => value > 1 };
+
+  assertEquals(await cache.cached("k", options, source.load), 1);
+  assertEquals(cache.size, 0);
+
+  assertEquals(await cache.cached("k", options, source.load), 2);
+  assertEquals(await cache.cached("k", options, source.load), 2);
+  assertEquals(source.calls(), 2);
+});
+
+Deno.test("a refresh that may not be stored leaves the stale value in place", async () => {
+  const clock = fakeClock();
+  const cache = new DataCache<number>(10, clock.now);
+  const source = counter();
+  const options = { ...OPTIONS, isStorable: (value: number) => value !== 2 };
+
+  await cache.cached("k", options, source.load);
+  clock.advance(OPTIONS.ttlMs);
+
+  assertEquals(await cache.cached("k", options, source.load), 1);
+  await settled();
+
+  assertEquals(await cache.cached("k", options, source.load), 1);
+  assertEquals(source.calls(), 2);
+});

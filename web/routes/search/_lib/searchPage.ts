@@ -1,6 +1,7 @@
 import {
   type Crumb,
   type DmozClient,
+  DmozError,
   getClient,
   isTooBroad,
   type Link,
@@ -8,6 +9,7 @@ import {
   SEARCH_QUERY_MAX_CHARS,
   type SearchLink,
   type SearchResult,
+  Status,
 } from "../../../lib/dmoz-client.ts";
 import { embedQuery } from "../../../lib/embedder.ts";
 import { searchFailureMessage } from "./failure.ts";
@@ -415,8 +417,13 @@ function normalisedQuery(raw: string | null): string {
   return (raw ?? "").trim().replace(/\s+/g, " ");
 }
 
+function isUnanswerable(e: unknown): boolean {
+  return e instanceof DmozError && e.status === Status.Invalid;
+}
+
 function failure(e: unknown): Pick<SearchData, "error"> & { init?: PageInit } {
   if (e instanceof SearchRefusal) return { error: e.message, init: e.init };
+  if (isUnanswerable(e) && !isTooBroad(e)) return {};
 
   return {
     error: searchFailureMessage(e),
@@ -452,22 +459,29 @@ export async function searchPage(
     literal: !plain && params.get("literal") === "1",
     after: plain ? 0 : parsePositiveInt(params.get("after")),
   };
-  const watch = stopwatch();
+  let serverTiming: string | undefined;
 
   try {
     const found = await searchCache.cached(
       JSON.stringify(ask),
       SEARCH_FRESHNESS,
-      () => loadSearch(ask, watch),
+      async () => {
+        const watch = stopwatch();
+        const loaded = await loadSearch(ask, watch);
+        serverTiming = watch.serverTiming();
+
+        return loaded;
+      },
     );
     const data = "filtered" in found
       ? { ...base, filtered: found.filtered }
       : rankedData(found, q, sort, cat, year);
 
-    return {
-      data,
-      init: { status: 200, headers: { "Server-Timing": watch.serverTiming() } },
-    };
+    const init = serverTiming
+      ? { status: 200, headers: { "Server-Timing": serverTiming } }
+      : undefined;
+
+    return { data, init };
   } catch (e) {
     const { error, init } = failure(e);
 

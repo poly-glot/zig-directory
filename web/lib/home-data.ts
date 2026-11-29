@@ -20,14 +20,29 @@ export interface HomeData {
 const FEATURED_LINKS = 6;
 const HOME_KEY = "home";
 const HOME_CACHE_ENTRIES = 1;
-const HOME_FRESHNESS: CacheOptions = { ttlMs: 60_000, staleMs: 3_600_000 };
+interface LoadedHome {
+  data: HomeData;
+  degraded: boolean;
+}
 
-const homeCache = new DataCache<HomeData>(HOME_CACHE_ENTRIES);
+interface Annotated {
+  links: LinkWithCategory[];
+  degraded: boolean;
+}
+
+const HOME_FRESHNESS: CacheOptions<LoadedHome> = {
+  ttlMs: 60_000,
+  staleMs: 3_600_000,
+  isStorable: (home) => !home.degraded,
+};
+
+const homeCache = new DataCache<LoadedHome>(HOME_CACHE_ENTRIES);
 
 async function annotateLinks(
   client: DmozClient,
   links: Link[],
-): Promise<LinkWithCategory[]> {
+): Promise<Annotated> {
+  let degraded = false;
   const uniqueIds = [...new Set(links.map((l) => l.categoryId))]
     .filter((id) => id > 0);
   const filedIn = new Map<number, { name: string; linkCountSubtree: number }>();
@@ -43,10 +58,11 @@ async function annotateLinks(
       }
     } catch (e) {
       console.error("annotateLinks: getCategoriesByIds failed:", e);
+      degraded = true;
     }
   }
 
-  return links.map((link) => {
+  const annotated = links.map((link) => {
     const entry = filedIn.get(link.categoryId) ??
       { name: "", linkCountSubtree: 0 };
     return {
@@ -55,6 +71,8 @@ async function annotateLinks(
       categoryLinkCountSubtree: entry.linkCountSubtree,
     };
   });
+
+  return { links: annotated, degraded };
 }
 
 async function loadStatsSafe(client: DmozClient): Promise<DbStats | null> {
@@ -66,21 +84,32 @@ async function loadStatsSafe(client: DmozClient): Promise<DbStats | null> {
   }
 }
 
-async function loadHomepage(): Promise<HomeData> {
+async function loadHomepage(): Promise<LoadedHome> {
   const client = getClient();
-  const { categories } = await loadEntryCategories(client);
+  const entry = await loadEntryCategories(client);
   const { links } = await client.listAllLinks({ limit: FEATURED_LINKS });
-  const featuredLinks = await annotateLinks(client, links);
+  const featured = await annotateLinks(client, links);
   const dbStats = await loadStatsSafe(client);
 
-  return { categories, featuredLinks, dbStats };
+  return {
+    data: {
+      categories: entry.categories,
+      featuredLinks: featured.links,
+      dbStats,
+    },
+    degraded: entry.degraded || featured.degraded || dbStats === null,
+  };
 }
 
 export async function homePage(): Promise<Rendered<HomeData>> {
   try {
-    return {
-      data: await homeCache.cached(HOME_KEY, HOME_FRESHNESS, loadHomepage),
-    };
+    const home = await homeCache.cached(
+      HOME_KEY,
+      HOME_FRESHNESS,
+      loadHomepage,
+    );
+
+    return { data: home.data };
   } catch (e) {
     console.error("Failed to load homepage data:", e);
 

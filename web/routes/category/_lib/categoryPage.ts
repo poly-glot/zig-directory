@@ -47,27 +47,39 @@ interface Listing {
   links: LinkWithCategory[];
   total: number;
   offsetCapHit: boolean;
+  degraded: boolean;
+}
+
+interface Annotated {
+  links: LinkWithCategory[];
+  degraded: boolean;
 }
 
 const RELATED_CATEGORIES = 6;
 const PAST_OFFSET_CAP = "past-cap";
 
 const LISTING_CACHE_ENTRIES = 500;
-const LISTING_FRESHNESS: CacheOptions = { ttlMs: 60_000, staleMs: 3_600_000 };
 const RELATED_CACHE_ENTRIES = 5_000;
 const RELATED_FRESHNESS: CacheOptions = {
   ttlMs: 30 * 60_000,
   staleMs: 6 * 3_600_000,
 };
 
-const listingCache = new DataCache<Listing>(LISTING_CACHE_ENTRIES);
-const relatedCache = new DataCache<RelatedCategory[]>(RELATED_CACHE_ENTRIES);
-
 function isUnknownCategory(e: unknown): boolean {
   if (!(e instanceof DmozError)) return false;
 
   return e.status === Status.NotFound || e.status === Status.Invalid;
 }
+
+const LISTING_FRESHNESS: CacheOptions<Listing> = {
+  ttlMs: 60_000,
+  staleMs: 3_600_000,
+  isAuthoritative: isUnknownCategory,
+  isStorable: (listing) => !listing.degraded,
+};
+
+const listingCache = new DataCache<Listing>(LISTING_CACHE_ENTRIES);
+const relatedCache = new DataCache<RelatedCategory[]>(RELATED_CACHE_ENTRIES);
 
 function isPastOffsetCap(pageNum: number): boolean {
   return (pageNum - 1) * PAGE_SIZE > OFFSET_CAP;
@@ -132,7 +144,8 @@ async function annotateLinks(
   client: DmozClient,
   links: Link[],
   own: BrowseResult["category"],
-): Promise<LinkWithCategory[]> {
+): Promise<Annotated> {
+  let degraded = false;
   const fallback = {
     name: own.name,
     linkCountSubtree: own.linkCountSubtreeApproved,
@@ -152,10 +165,11 @@ async function annotateLinks(
       }
     } catch (e) {
       console.error("annotateLinks: getCategoriesByIds failed:", e);
+      degraded = true;
     }
   }
 
-  return links.map((link) => {
+  const annotated = links.map((link) => {
     const entry = filedIn.get(link.categoryId) ?? fallback;
     return {
       ...link,
@@ -163,6 +177,8 @@ async function annotateLinks(
       categoryLinkCountSubtree: entry.linkCountSubtree,
     };
   });
+
+  return { links: annotated, degraded };
 }
 
 async function loadListing(
@@ -177,6 +193,7 @@ async function loadListing(
       links: [],
       total: result.category.linkCountSubtreeApproved,
       offsetCapHit: true,
+      degraded: false,
     };
   }
 
@@ -184,9 +201,19 @@ async function loadListing(
     offset: (pageNum - 1) * PAGE_SIZE,
     limit: PAGE_SIZE,
   });
-  const links = await annotateLinks(client, linksPage.links, result.category);
+  const annotated = await annotateLinks(
+    client,
+    linksPage.links,
+    result.category,
+  );
 
-  return { result, links, total: linksPage.total, offsetCapHit: false };
+  return {
+    result,
+    links: annotated.links,
+    total: linksPage.total,
+    offsetCapHit: false,
+    degraded: annotated.degraded,
+  };
 }
 
 function emptyData(

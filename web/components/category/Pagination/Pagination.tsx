@@ -38,7 +38,6 @@ function PagerCell(
       key={p}
       class={p === page ? "active" : ""}
       href={buildPageUrl(path, p)}
-      rel="nofollow"
     >
       {p}
     </a>
@@ -51,21 +50,13 @@ export default function Pagination({ path, page, totalPages }: Props) {
   return (
     <nav class="pager mt-48" aria-label="Pagination">
       {page > 1
-        ? (
-          <a class="prev" href={buildPageUrl(path, page - 1)} rel="nofollow">
-            ← Prev
-          </a>
-        )
+        ? <a class="prev" href={buildPageUrl(path, page - 1)}>← Prev</a>
         : null}
       {cells.map((p, i) => (
         <PagerCell key={`c${i}`} p={p} page={page} path={path} idx={i} />
       ))}
       {page < totalPages
-        ? (
-          <a class="next" href={buildPageUrl(path, page + 1)} rel="nofollow">
-            Next →
-          </a>
-        )
+        ? <a class="next" href={buildPageUrl(path, page + 1)}>Next →</a>
         : null}
     </nav>
   );

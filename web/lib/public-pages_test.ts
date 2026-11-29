@@ -21,7 +21,7 @@ const STATS_BYTES = 48;
 const PAST_TTL_MS = 5 * 60_000;
 const PAST_STALE_MS = 7 * 3_600_000;
 
-type Mode = "up" | "down" | "missing" | "broad";
+type Mode = "up" | "down" | "missing" | "broad" | "invalid" | "degraded";
 
 function browsePayload(): Uint8Array {
   const payload = new Uint8Array(CATEGORY_SIZE + 2 + 2 + 8);
@@ -43,8 +43,16 @@ function tooBroad(op: number): Uint8Array {
   return frame;
 }
 
+const DEGRADED_OPS = new Set<number>([Op.Stats, Op.GetCategoriesByIds]);
+
 function reply(mode: Mode, frame: FakeFrame): Uint8Array {
   if (mode === "broad") return tooBroad(frame.op);
+  if (mode === "invalid") {
+    return responseFrame(frame.op, new Uint8Array(0), INVALID);
+  }
+  if (mode === "degraded" && DEGRADED_OPS.has(frame.op)) {
+    return responseFrame(frame.op, new Uint8Array(0), ERR);
+  }
   if (mode === "down") return responseFrame(frame.op, new Uint8Array(0), ERR);
   if (mode === "missing") {
     return responseFrame(frame.op, new Uint8Array(0), NOT_FOUND);
@@ -147,6 +155,81 @@ Deno.test("public pages answer honestly as the backend comes and goes", async (t
 
         mode = "up";
         assertServed(await categoryPage("no/such/place", ask("")));
+      },
+    );
+
+    await t.step(
+      "a category deleted after it was cached turns 404 instead of staying stale",
+      async () => {
+        mode = "up";
+        assertServed(await categoryPage("moved/away", ask("")));
+
+        mode = "missing";
+        skewMs += PAST_TTL_MS;
+        assertServed(await categoryPage("moved/away", ask("")));
+        await settled();
+
+        assertEquals(
+          (await categoryPage("moved/away", ask(""))).init?.status,
+          404,
+        );
+      },
+    );
+
+    await t.step(
+      "a home page missing its stats is served once and never cached",
+      async () => {
+        mode = "degraded";
+        const first = await homePage();
+
+        assertServed(first);
+        assertEquals(first.data.dbStats, null);
+
+        const requests = backend.frames.length;
+        await homePage();
+        assertEquals(backend.frames.length > requests, true);
+      },
+    );
+
+    await t.step(
+      "a degraded refresh leaves the complete home page in place",
+      async () => {
+        mode = "up";
+        assertEquals((await homePage()).data.dbStats !== null, true);
+
+        mode = "degraded";
+        skewMs += PAST_TTL_MS;
+        await homePage();
+        await settled();
+
+        assertEquals((await homePage()).data.dbStats !== null, true);
+      },
+    );
+
+    await t.step(
+      "a search the backend calls invalid shows no results with 200 and is not cached",
+      async () => {
+        mode = "invalid";
+        const refused = await searchPage(ask("q=%2B%2B&plain=1"));
+
+        assertServed(refused);
+        assertEquals(refused.data.rawResults.links.length, 0);
+
+        mode = "up";
+        const requests = backend.frames.length;
+        assertServed(await searchPage(ask("q=%2B%2B&plain=1")));
+        assertEquals(backend.frames.length > requests, true);
+      },
+    );
+
+    await t.step(
+      "a search in a category that does not exist names it with 200",
+      async () => {
+        mode = "missing";
+        const unmatched = await searchPage(ask("q=in:no/such/place"));
+
+        assertEquals(unmatched.init, undefined);
+        assertEquals(unmatched.data.error?.includes("no/such/place"), true);
       },
     );
 

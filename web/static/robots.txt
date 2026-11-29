@@ -7,5 +7,8 @@ Disallow: /auth
 Disallow: /dashboard
 Disallow: /submit
 Disallow: /mcp
-Disallow: /*?
+Disallow: /*?sort=
+Disallow: /*&sort=
+Disallow: /*?tag=
+Disallow: /*&tag=
 Crawl-delay: 5

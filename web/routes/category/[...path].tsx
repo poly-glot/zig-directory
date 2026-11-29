@@ -25,7 +25,9 @@ export const handler = define.handlers<CategoryData>({
 
     ctx.state.title = category?.name ?? data.error;
     if (category?.description) ctx.state.description = category.description;
-    if (ctx.url.search) ctx.state.robots = NOINDEX_FOLLOW;
+    if (data.sort !== "relevance" || data.activeTag) {
+      ctx.state.robots = NOINDEX_FOLLOW;
+    }
 
     return page(data, init);
   },

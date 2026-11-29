@@ -1,6 +1,8 @@
-export interface CacheOptions {
+export interface CacheOptions<T = unknown> {
   ttlMs: number;
   staleMs: number;
+  isAuthoritative?: (error: unknown) => boolean;
+  isStorable?: (value: T) => boolean;
 }
 
 export type Clock = () => number;
@@ -31,16 +33,16 @@ export class DataCache<T> {
 
   cached(
     key: string,
-    options: CacheOptions,
+    options: CacheOptions<T>,
     loader: () => Promise<T>,
   ): Promise<T> {
     const entry = this.#entries.get(key);
-    if (!entry) return this.#load(key, loader);
+    if (!entry) return this.#load(key, options, loader);
 
     const now = this.now();
     if (now - entry.loadedAt >= options.staleMs) {
       this.#entries.delete(key);
-      return this.#load(key, loader);
+      return this.#load(key, options, loader);
     }
 
     this.#entries.delete(key);
@@ -48,20 +50,27 @@ export class DataCache<T> {
 
     if (now - entry.checkedAt >= options.ttlMs) {
       entry.checkedAt = now;
-      this.#load(key, loader).catch((e) => {
-        console.error(`refresh of ${key} failed, serving the stale copy:`, e);
+      this.#load(key, options, loader).catch((e) => {
+        console.error(`refresh of ${key} failed:`, e);
       });
     }
     return Promise.resolve(entry.value);
   }
 
-  #load(key: string, loader: () => Promise<T>): Promise<T> {
+  #load(
+    key: string,
+    options: CacheOptions<T>,
+    loader: () => Promise<T>,
+  ): Promise<T> {
     const inFlight = this.#loading.get(key);
     if (inFlight) return inFlight;
 
     const load = Promise.resolve().then(loader).then((value) => {
-      this.#store(key, value);
+      if (options.isStorable?.(value) ?? true) this.#store(key, value);
       return value;
+    }, (e) => {
+      if (options.isAuthoritative?.(e)) this.#entries.delete(key);
+      throw e;
     }).finally(() => this.#loading.delete(key));
 
     this.#loading.set(key, load);
