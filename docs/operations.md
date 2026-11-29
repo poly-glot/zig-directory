@@ -335,11 +335,11 @@ ends it. A crawler walking the whole tree is long-tail load.
 
 ### Running the load test
 
-Against production it is the owner's call each time. The script's defaults are production and 300 users for 5
-minutes, so always pass the flags. Start at 20:
+Against production it is the owner's call each time. The script needs `BASE_URL` and defaults to 10 users for one
+minute. Start at 20:
 
 ```bash
-k6 run -e VUS=20 -e DURATION=1m k6/stress.js
+k6 run -e BASE_URL=https://directory.junaid.guru -e VUS=20 -e DURATION=1m k6/stress.js
 ```
 
 Watch `kubectl -n dmozdb get hpa web -w`, `kubectl -n dmozdb top pods` and the `dmozdb-0` restart count in a
