@@ -1,3 +1,5 @@
+import { isPublicIpAddress } from "./ip-address.ts";
+
 export interface CimdClient {
   clientId: string;
   redirectUris: string[];
@@ -17,34 +19,6 @@ const PUBLIC_AUTH_METHODS = new Set(["none"]);
 
 const cache = new Map<string, CacheEntry>();
 
-function ipv4IsPrivate(address: string): boolean {
-  const octets = address.split(".").map(Number);
-  if (
-    octets.length !== 4 ||
-    octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)
-  ) {
-    return true;
-  }
-  const [a, b] = octets;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return a >= 224;
-}
-
-function ipv6IsPrivate(address: string): boolean {
-  const value = address.toLowerCase();
-  if (value === "::1" || value === "::") return true;
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(value);
-  if (mapped) return ipv4IsPrivate(mapped[1]);
-  const head = parseInt(value.split(":")[0] || "0", 16);
-  if ((head & 0xfe00) === 0xfc00) return true;
-  if ((head & 0xffc0) === 0xfe80) return true;
-  return (head & 0xff00) === 0xff00;
-}
-
 async function resolvesToPublicAddress(hostname: string): Promise<boolean> {
   if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname) || hostname.includes(":")) {
     return false;
@@ -59,9 +33,7 @@ async function resolvesToPublicAddress(hostname: string): Promise<boolean> {
   );
   if (addresses.length === 0) return false;
 
-  return addresses.every((address) =>
-    address.includes(":") ? !ipv6IsPrivate(address) : !ipv4IsPrivate(address)
-  );
+  return addresses.every(isPublicIpAddress);
 }
 
 async function validateDocumentUrl(clientId: string): Promise<URL | null> {

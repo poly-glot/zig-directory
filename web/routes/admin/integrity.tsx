@@ -14,40 +14,19 @@ import { relativeTime } from "../../lib/format.ts";
 import IntegrityIndexRow, {
   pctLabel,
 } from "../../components/admin/IntegrityIndexRow/IntegrityIndexRow.tsx";
+import TypedConfirmForm from "../../islands/TypedConfirmForm.tsx";
+import {
+  applyIntegrityAction,
+  CONFIRM_FIELD,
+  MAINTENANCE_COST,
+  RUN_VERIFIER_PHRASE,
+} from "../../lib/integrity-actions.ts";
 
 interface Data {
   snapshot: IndexHealthSnapshot | null;
   message?: string;
   error?: string;
   adminCtx: AdminContext;
-}
-
-async function applyAction(
-  form: FormData,
-  client: ReturnType<typeof getClient>,
-): Promise<{ message?: string; error?: string }> {
-  const action = form.get("action");
-  try {
-    if (action === "run_verifier") {
-      const snap = await client.runVerifier();
-      return {
-        message: `Verifier completed at ${
-          new Date(snap.lastRunAt * 1000).toISOString()
-        }.`,
-      };
-    }
-    if (action === "rebuild_index") {
-      const name = String(form.get("name") ?? "");
-      const result = await client.rebuildIndex(name);
-      return {
-        message:
-          `Rebuilt ${name}: ${result.entriesInserted} entries inserted in ${result.elapsedMs} ms.`,
-      };
-    }
-    return { error: "Unknown action." };
-  } catch (e) {
-    return { error: String(e) };
-  }
 }
 
 export const handler = define.handlers<Data>({
@@ -65,7 +44,7 @@ export const handler = define.handlers<Data>({
 
   async POST(ctx) {
     const form = await ctx.req.formData();
-    const result = await applyAction(form, getClient());
+    const result = await applyIntegrityAction(form);
     const snapshot = await getClient().indexHealth().catch(() => null);
     const adminCtx = await loadAdminContext();
     return page({ snapshot, ...result, adminCtx });
@@ -126,10 +105,18 @@ export default define.page<typeof handler>(function IntegrityPage(props) {
                 <IntegrityIndexRow key={idx.name} idx={idx} />
               ))}
             </AdminTable>
-            <form method="POST" class="mt-24">
+            <Banner variant="info" message={MAINTENANCE_COST} />
+            <TypedConfirmForm
+              class="mt-24"
+              title="Run the verifier now?"
+              warning={MAINTENANCE_COST}
+              confirmPhrase={RUN_VERIFIER_PHRASE}
+              confirmField={CONFIRM_FIELD}
+              primaryLabel="Run verifier"
+            >
               <input type="hidden" name="action" value="run_verifier" />
               <button type="submit" class="btn">Run verifier now</button>
-            </form>
+            </TypedConfirmForm>
           </>
         )
         : null}

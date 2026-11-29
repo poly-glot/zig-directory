@@ -1,5 +1,10 @@
 import type { IndexHealthEntry } from "../../../lib/dmoz-client.ts";
-import ConfirmForm from "../../../islands/ConfirmForm.tsx";
+import TypedConfirmForm from "../../../islands/TypedConfirmForm.tsx";
+import {
+  CONFIRM_FIELD,
+  MAINTENANCE_COST,
+  rebuildPhrase,
+} from "../../../lib/integrity-actions.ts";
 import RowActions from "../RowActions/RowActions.tsx";
 
 interface Props {
@@ -22,13 +27,17 @@ function CoverageDot({ entry }: { entry: IndexHealthEntry }) {
 
 function RebuildButton({ name }: { name: string }) {
   return (
-    <ConfirmForm
-      message={`Rebuild ${name}? This may take minutes on a large dataset.`}
+    <TypedConfirmForm
+      title={`Rebuild ${name}?`}
+      warning={MAINTENANCE_COST}
+      confirmPhrase={rebuildPhrase(name)}
+      confirmField={CONFIRM_FIELD}
+      primaryLabel="Rebuild"
     >
       <input type="hidden" name="action" value="rebuild_index" />
       <input type="hidden" name="name" value={name} />
       <button type="submit" class="btn small ghost">Re-derive</button>
-    </ConfirmForm>
+    </TypedConfirmForm>
   );
 }
 

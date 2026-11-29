@@ -4,14 +4,18 @@
 # The frontend runs as its own horizontally-scaled OKE Deployment, reaching the
 # backend over a ClusterIP service. We follow Fresh's deno-compile deployment
 # recipe (https://usefresh.dev/docs/deployment/deno-compile): `deno task build`
-# then `deno compile` the _fresh/compiled-entry.js into one executable that
-# embeds the Deno runtime, the built bundle, and the static assets. The runtime
-# stage therefore needs no Deno install — just a glibc base.
+# then `deno compile` into one executable that embeds the Deno runtime, the
+# built bundle, and the static assets. The runtime stage therefore needs no
+# Deno install — just a glibc base.
 #
-# Two deviations from the doc's bare command, both load-bearing here:
+# Three deviations from the doc's bare command, all load-bearing here:
 #   --unstable-kv   the app calls Deno.openKv (lib/kv-users.ts); the flag must
 #                   be baked into the binary or KV access throws at runtime.
 #   --include static  favicon.ico / logo.svg are served from static/ at runtime.
+#   server-entry.ts   our entry, not the generated _fresh/compiled-entry.js:
+#                   that one keeps no handle to the server, so SIGTERM cut
+#                   requests in flight. Ours imports the same _fresh/server.js,
+#                   reads the same PORT and HOSTNAME, and drains on SIGTERM.
 #
 # It reaches the backend over DMOZDB_HOST/DMOZDB_PORT and stores users/sessions
 # in the denokv service (KV_PATH + DENO_KV_ACCESS_TOKEN) — both injected by the
@@ -38,7 +42,7 @@ COPY web/ ./
 # ~65 MB of unused node_modules into the binary (verified: it still boots, serves,
 # and opens KV without them).
 RUN deno task build && rm -rf node_modules
-RUN deno install --entrypoint _fresh/compiled-entry.js && \
+RUN deno install --entrypoint server-entry.ts && \
     cd node_modules/.deno/onnxruntime-node@*/node_modules/onnxruntime-node/bin/napi-v6 && \
     rm -rf darwin win32 linux/x64 && \
     mv linux/arm64/libonnxruntime.so.1 /web/
@@ -49,7 +53,7 @@ RUN deno compile \
     --include static \
     --unstable-kv \
     -A \
-    _fresh/compiled-entry.js
+    server-entry.ts
 
 # ── Stage 2: runtime ───────────────────────────────────────
 # The compiled binary bundles the Deno runtime, so no Deno here — just glibc,
@@ -74,7 +78,7 @@ ENV EMBEDDING_MODEL_DIR=/opt/models/bge-small-en-v1.5
 ENV ENTITY_DATA_DIR=/opt/entity-data
 ENV NER_MODEL_DIR=/opt/models/bert-base-NER
 
-# compiled-entry.js reads PORT and HOSTNAME; bind all interfaces in-container.
+# server-entry.ts reads PORT and HOSTNAME; bind all interfaces in-container.
 ENV HOSTNAME=0.0.0.0
 ENV PORT=8000
 
@@ -88,5 +92,6 @@ ENV KV_PATH=/data/users.db
 
 EXPOSE 8000
 
-# tini as PID 1 reaps zombies and forwards SIGTERM to the server for a clean exit.
+# tini as PID 1 reaps zombies and forwards SIGTERM to the server, which stops
+# accepting, finishes the requests in flight and exits (server-entry.ts).
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/dmozdb-web"]

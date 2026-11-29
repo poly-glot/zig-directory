@@ -1,98 +1,40 @@
 import { page } from "fresh";
 import { define } from "../../utils.ts";
-import { createUser, updateUser } from "../../lib/kv-users.ts";
-import { clientAddress, consumeAttempt } from "../../lib/rate-limit.ts";
-import { createSession } from "../../lib/session.ts";
+import { issueFormStamp } from "../../lib/form-stamp.ts";
 import Eyebrow from "../../components/common/Eyebrow/Eyebrow.tsx";
 import styles from "./login.module.css";
-
-interface Values {
-  email?: string;
-  username?: string;
-  displayName?: string;
-}
+import {
+  DECOY_FIELD,
+  signUp,
+  STAMP_FIELD,
+  type Values,
+} from "./_lib/signUp.ts";
 
 interface Data {
   errors?: Record<string, string>;
   values?: Values;
+  formStamp: string | null;
 }
 
-function validate(
-  form: FormData,
-): { errors: Record<string, string>; values: Values } {
-  const email = form.get("email")?.toString()?.trim() ?? "";
-  const username = form.get("username")?.toString()?.trim() ?? "";
-  const displayName = form.get("displayName")?.toString()?.trim() ?? "";
-  const password = form.get("password")?.toString() ?? "";
-  const confirmPassword = form.get("confirmPassword")?.toString() ?? "";
-
-  const values: Values = { email, username, displayName };
-  const errors: Record<string, string> = {};
-
-  if (!email) errors.email = "Email is required";
-  else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    errors.email = "Please enter a valid email address";
-  }
-
-  if (!username) errors.username = "Username is required";
-  else if (username.length < 3) {
-    errors.username = "Username must be at least 3 characters";
-  } else if (!/^[a-zA-Z0-9_-]+$/.test(username)) {
-    errors.username =
-      "Username may only contain letters, numbers, hyphens, and underscores";
-  }
-
-  if (!password) errors.password = "Password is required";
-  else if (password.length < 8) {
-    errors.password = "Password must be at least 8 characters";
-  }
-
-  if (password !== confirmPassword) {
-    errors.confirmPassword = "Passwords do not match";
-  }
-
-  return { errors, values };
+async function formPage(
+  data: Omit<Data, "formStamp">,
+  init?: ResponseInit,
+) {
+  return page({ ...data, formStamp: await issueFormStamp() }, init);
 }
 
 export const handler = define.handlers<Data>({
-  GET(ctx) {
+  async GET(ctx) {
     ctx.state.title = "Create account";
-    return page({});
+    return await formPage({});
   },
 
   async POST(ctx) {
-    const form = await ctx.req.formData();
-    const { errors, values } = validate(form);
-    if (Object.keys(errors).length > 0) return page({ errors, values });
+    const outcome = await signUp(await ctx.req.formData(), ctx.req, ctx.info);
+    if (outcome instanceof Response) return outcome;
 
-    if (!(await consumeAttempt("register", clientAddress(ctx.req, ctx.info)))) {
-      return page({
-        errors: { general: "Too many accounts created. Try again later." },
-        values,
-      }, { status: 429 });
-    }
-
-    const email = values.email!;
-    const username = values.username!;
-    const displayName = values.displayName!;
-    const password = form.get("password")!.toString();
-
-    try {
-      const user = await createUser(email, username, password);
-      if (displayName) await updateUser(user.id, { displayName });
-      const { cookie } = await createSession(user.id, ctx.req);
-      return new Response(null, {
-        status: 303,
-        headers: { Location: "/", "Set-Cookie": cookie },
-      });
-    } catch (err) {
-      const msg = (err as Error).message;
-      const map: Record<string, string> = {};
-      if (msg.includes("email")) map.email = msg;
-      else if (msg.includes("username")) map.username = msg;
-      else map.general = msg;
-      return page({ errors: map, values });
-    }
+    const { init, ...answer } = outcome;
+    return await formPage(answer, init);
   },
 });
 
@@ -104,7 +46,7 @@ function FieldError(
 }
 
 export default define.page<typeof handler>(function RegisterPage(props) {
-  const { errors, values } = props.data;
+  const { errors, values, formStamp } = props.data;
   return (
     <div class="container">
       <div class={`${styles.card} ${styles.single}`}>
@@ -119,6 +61,18 @@ export default define.page<typeof handler>(function RegisterPage(props) {
             ? <div class="banner error mt-24">{errors.general}</div>
             : null}
           <form method="POST" class={styles.form}>
+            {formStamp
+              ? <input type="hidden" name={STAMP_FIELD} value={formStamp} />
+              : null}
+            <div class={styles.decoy} aria-hidden="true">
+              <label for={DECOY_FIELD}>Referral code</label>
+              <input
+                id={DECOY_FIELD}
+                name={DECOY_FIELD}
+                tabindex={-1}
+                autocomplete="off"
+              />
+            </div>
             <div class="form-grid two">
               <div class="field">
                 <label for="displayName">Display name</label>

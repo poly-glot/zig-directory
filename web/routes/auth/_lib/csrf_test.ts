@@ -176,12 +176,7 @@ Deno.test({
   ...kvTest,
   name: "/api/auth still refuses text/plain bodies",
   async fn() {
-    const registration = JSON.stringify({
-      action: "register",
-      email: "csrf@example.com",
-      username: "csrfuser",
-      password: "12345678",
-    });
+    const registration = JSON.stringify({ action: "logout" });
 
     const textPlain = await callHandler(
       apiAuth,
@@ -210,6 +205,6 @@ Deno.test({
         ),
       ),
     ) as Response;
-    assertEquals(registered.status, 201);
+    assertEquals(registered.status, 200);
   },
 });

@@ -416,6 +416,8 @@ function f32Bytes(vector: Float32Array): Uint8Array {
 
 /** A cursor-paged list response: a page of links plus the cursor for the
  *  next page. `nextAfterId === 0` means there is no further page. */
+export type SearchScope = "both" | "links" | "categories";
+
 export interface LinkPage {
   links: Link[];
   nextAfterId: number;
@@ -1514,7 +1516,7 @@ export class DmozClient {
     query: string,
     opts: {
       limit?: number;
-      scope?: "both" | "links" | "categories";
+      scope?: SearchScope;
       mode?: "all_terms" | "ranked";
       queryEmbedding?: QueryEmbedding;
       capPerSite?: boolean;

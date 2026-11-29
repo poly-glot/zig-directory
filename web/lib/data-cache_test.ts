@@ -201,3 +201,27 @@ Deno.test("a refresh that may not be stored leaves the stale value in place", as
   assertEquals(await cache.cached("k", options, source.load), 1);
   assertEquals(source.calls(), 2);
 });
+
+Deno.test("a forced refresh loads at once and its value serves later readers", async () => {
+  const clock = fakeClock();
+  const cache = new DataCache<number>(10, clock.now);
+  const source = counter();
+
+  assertEquals(await cache.cached("k", OPTIONS, source.load), 1);
+  assertEquals(await cache.refreshed("k", OPTIONS, source.load), 2);
+  assertEquals(await cache.cached("k", OPTIONS, source.load), 2);
+  assertEquals(source.calls(), 2);
+});
+
+Deno.test("a forced refresh that fails rejects and leaves the stored value", async () => {
+  const clock = fakeClock();
+  const cache = new DataCache<number>(10, clock.now);
+  let down = false;
+  const source = counter(() => down);
+
+  await cache.cached("k", OPTIONS, source.load);
+  down = true;
+
+  await assertRejects(() => cache.refreshed("k", OPTIONS, source.load));
+  assertEquals(await cache.cached("k", OPTIONS, source.load), 1);
+});

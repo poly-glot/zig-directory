@@ -5,6 +5,7 @@ import {
   COUNTRY_EDGES,
   type CountryEdge,
   getClient,
+  type LinkQuery,
   type LinkQueryGroupBy,
   MAX_ENTITY_NAME_BYTES,
   QUERY_LINKS_MAX_ROWS,
@@ -15,10 +16,13 @@ import { categoryPath } from "../../../../lib/format.ts";
 import {
   afterCursor,
   badRequest,
-  categoryNotFound,
+  cachedAnswer,
+  categoryAt,
   cursorMessage,
   errorResponse,
+  FACTS_ANSWER,
   linkJson,
+  StillLoading,
 } from "../_lib/api.ts";
 
 const GROUP_BY: readonly LinkQueryGroupBy[] = [
@@ -96,6 +100,48 @@ function rows(raw: string | null, fallback: number): number | undefined {
 
 function unknownParameters(params: URLSearchParams): string[] {
   return [...new Set(params.keys())].filter((name) => !PARAMETERS.has(name));
+}
+
+type FactsAsk = Omit<LinkQuery, "categoryId"> & { path: string };
+
+async function linkFacts({ path, ...query }: FactsAsk) {
+  const client = getClient();
+  const categoryId = path === "" ? 0 : (await categoryAt(path)).category.id;
+
+  const result = await client.queryLinks({ ...query, categoryId });
+  if (!result.ready) throw new StillLoading();
+
+  const categoryIds = new Set([
+    ...result.links.map((l) => l.categoryId),
+    ...result.groups.map((g) => g.categoryId).filter((id) => id > 0),
+  ]);
+  const chains = await client.breadcrumbsByIds([...categoryIds]);
+  const pathOf = (id: number) => categoryPath(chains.get(id) ?? []);
+
+  return {
+    total: result.total,
+    sites: result.sites,
+    hosts: result.hosts,
+    domains: result.domains,
+    categories: result.categories,
+    groups: result.groups.map((g) => ({
+      key: g.categoryId > 0 ? pathOf(g.categoryId) : g.label,
+      links: g.links,
+      sites: g.sites,
+    })),
+    links: result.links.map((l) => ({
+      ...linkJson(l),
+      categoryPath: pathOf(l.categoryId),
+      site: l.site,
+      countries: {
+        cctld: l.cctldCountry || null,
+        category: l.categoryCountry || null,
+        entities: l.entityCountries,
+      },
+      religions: l.religions,
+    })),
+    nextAfterId: result.nextAfterId,
+  };
 }
 
 export const handler = define.handlers({
@@ -177,71 +223,33 @@ export const handler = define.handlers({
       );
     }
 
+    const ask: FactsAsk = {
+      path,
+      categoryNames: named,
+      wordsWithinBudget: withinBudget,
+      domain,
+      country: country.toUpperCase(),
+      via,
+      hostedOnly: ["1", "true"].includes(params.get("hosted") ?? ""),
+      subdomainOnly: ["1", "true"].includes(params.get("subdomain") ?? ""),
+      words,
+      allWords: match === "all",
+      religions,
+      entity,
+      groupBy,
+      groupLimit,
+      limit,
+      afterId,
+    };
+
     try {
-      const client = getClient();
-      let categoryId = 0;
-      if (path !== "") {
-        const browsed = await client.browsePathIfFound(path);
-        if (!browsed) return categoryNotFound(path);
-        categoryId = browsed.category.id;
-      }
+      const answer = await cachedAnswer(
+        ["facts", ask],
+        FACTS_ANSWER,
+        () => linkFacts(ask),
+      );
 
-      const result = await client.queryLinks({
-        categoryId,
-        categoryNames: named,
-        wordsWithinBudget: withinBudget,
-        domain,
-        country: country.toUpperCase(),
-        via,
-        hostedOnly: ["1", "true"].includes(params.get("hosted") ?? ""),
-        subdomainOnly: ["1", "true"].includes(params.get("subdomain") ?? ""),
-        words,
-        allWords: match === "all",
-        religions,
-        entity,
-        groupBy,
-        groupLimit,
-        limit,
-        afterId,
-      });
-      if (!result.ready) {
-        return Response.json(
-          { error: "link facts are still loading, retry shortly" },
-          { status: 503 },
-        );
-      }
-
-      const categoryIds = new Set([
-        ...result.links.map((l) => l.categoryId),
-        ...result.groups.map((g) => g.categoryId).filter((id) => id > 0),
-      ]);
-      const chains = await client.breadcrumbsByIds([...categoryIds]);
-      const pathOf = (id: number) => categoryPath(chains.get(id) ?? []);
-
-      return Response.json({
-        total: result.total,
-        sites: result.sites,
-        hosts: result.hosts,
-        domains: result.domains,
-        categories: result.categories,
-        groups: result.groups.map((g) => ({
-          key: g.categoryId > 0 ? pathOf(g.categoryId) : g.label,
-          links: g.links,
-          sites: g.sites,
-        })),
-        links: result.links.map((l) => ({
-          ...linkJson(l),
-          categoryPath: pathOf(l.categoryId),
-          site: l.site,
-          countries: {
-            cctld: l.cctldCountry || null,
-            category: l.categoryCountry || null,
-            entities: l.entityCountries,
-          },
-          religions: l.religions,
-        })),
-        nextAfterId: result.nextAfterId,
-      });
+      return Response.json(answer);
     } catch (e) {
       return errorResponse(e);
     }

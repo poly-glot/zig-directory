@@ -111,8 +111,10 @@ namespace itself on every run.
 - **Frontend**: 2-4 replicas via HPA at 70% CPU; readiness is the web process
   alone (see [Health endpoints](#health-endpoints)); a rollout adds one pod
   before it removes one, a pod keeps serving for 10 s after it is told to stop
-  (it does not drain on SIGTERM, so that 10 s is all a request in flight gets),
-  and a PodDisruptionBudget keeps one pod through a node drain
+  and then drains: on SIGTERM it stops accepting connections, finishes the
+  requests in flight and exits, or gives up after 25 s (`web/server-entry.ts`;
+  the 40 s termination grace period covers both), and a PodDisruptionBudget
+  keeps one pod through a node drain
 - **denokv**: one replica, pinned by image digest; change the digest on purpose
 - **MCP**: one replica deliberately; the transport is session-oriented with no
   shared session store, so a second would strand sessions that do not land back

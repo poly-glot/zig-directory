@@ -4,9 +4,11 @@ import { parseEntityId } from "../../../../../lib/utils.ts";
 import {
   afterCursor,
   badRequest,
+  cachedAnswer,
   cursorMessage,
   errorResponse,
   linkJson,
+  LISTING_ANSWER,
   PAGE_SIZE_MESSAGE,
   pageSize,
 } from "../../_lib/api.ts";
@@ -23,16 +25,25 @@ export const handler = define.handlers({
     if (limit === undefined) return badRequest(PAGE_SIZE_MESSAGE);
 
     try {
-      const page = await getClient().listSubtreeLinks(categoryId, {
-        afterId,
-        limit,
-        status: "approved",
-      });
-      return Response.json({
-        links: page.links.map(linkJson),
-        total: page.total,
-        nextAfterId: page.nextAfterId,
-      });
+      const answer = await cachedAnswer(
+        ["links", categoryId, afterId, limit],
+        LISTING_ANSWER,
+        async () => {
+          const page = await getClient().listSubtreeLinks(categoryId, {
+            afterId,
+            limit,
+            status: "approved",
+          });
+
+          return {
+            links: page.links.map(linkJson),
+            total: page.total,
+            nextAfterId: page.nextAfterId,
+          };
+        },
+      );
+
+      return Response.json(answer);
     } catch (e) {
       return errorResponse(e);
     }

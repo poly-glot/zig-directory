@@ -59,6 +59,7 @@ const RELATED_CATEGORIES = 6;
 const PAST_OFFSET_CAP = "past-cap";
 
 const LISTING_CACHE_ENTRIES = 500;
+const BROWSE_CACHE_ENTRIES = 2_000;
 const RELATED_CACHE_ENTRIES = 5_000;
 const RELATED_FRESHNESS: CacheOptions = {
   ttlMs: 30 * 60_000,
@@ -78,7 +79,25 @@ const LISTING_FRESHNESS: CacheOptions<Listing> = {
   isStorable: (listing) => !listing.degraded,
 };
 
+const BROWSE_FRESHNESS: CacheOptions<BrowseResult> = {
+  ttlMs: 60_000,
+  staleMs: 3_600_000,
+  isAuthoritative: isUnknownCategory,
+};
+
 const listingCache = new DataCache<Listing>(LISTING_CACHE_ENTRIES);
+const browseCache = new DataCache<BrowseResult>(BROWSE_CACHE_ENTRIES);
+
+export function browsedCategory(
+  client: DmozClient,
+  path: string,
+): Promise<BrowseResult> {
+  return browseCache.cached(
+    path,
+    BROWSE_FRESHNESS,
+    () => client.browsePath(path),
+  );
+}
 const relatedCache = new DataCache<RelatedCategory[]>(RELATED_CACHE_ENTRIES);
 
 function isPastOffsetCap(pageNum: number): boolean {
@@ -186,7 +205,11 @@ async function loadListing(
   path: string,
   pageNum: number,
 ): Promise<Listing> {
-  const result = await client.browsePath(path);
+  const result = await browseCache.refreshed(
+    path,
+    BROWSE_FRESHNESS,
+    () => client.browsePath(path),
+  );
   if (isPastOffsetCap(pageNum)) {
     return {
       result,

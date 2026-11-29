@@ -29,6 +29,7 @@ export interface RefreshTokenRecord {
 }
 
 const AUTH_CODE_TTL = 60 * 1000;
+const CLIENT_IDLE_TTL = 90 * 24 * 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60 * 1000;
 const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 
@@ -63,14 +64,20 @@ export async function registerClient(
     clientName,
     createdAt: new Date().toISOString(),
   };
-  await kv.set(["oauth_clients", client.clientId], client);
+  await kv.set(["oauth_clients", client.clientId], client, {
+    expireIn: CLIENT_IDLE_TTL,
+  });
   return client;
 }
 
 export async function getClient(clientId: string): Promise<OAuthClient | null> {
   const kv = await getKv();
   const entry = await kv.get<OAuthClient>(["oauth_clients", clientId]);
-  return entry.value ?? null;
+  if (!entry.value) return null;
+
+  await kv.atomic().check(entry)
+    .set(entry.key, entry.value, { expireIn: CLIENT_IDLE_TTL }).commit();
+  return entry.value;
 }
 
 export async function resolveClient(

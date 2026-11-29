@@ -8,7 +8,12 @@ import {
   signAccessToken,
   verifyPkce,
 } from "../../../lib/oauth.ts";
-import { clientAddress, consumeAttempt } from "../../../lib/rate-limit.ts";
+import {
+  clientAddress,
+  consumeAttempt,
+  refundAttempt,
+  retryAfterHeader,
+} from "../../../lib/rate-limit.ts";
 import { oauthError } from "./_lib/errors.ts";
 
 async function authorizationCodeGrant(form: FormData): Promise<Response> {
@@ -87,26 +92,42 @@ async function refreshTokenGrant(form: FormData): Promise<Response> {
   });
 }
 
+function grant(
+  grantType: string | undefined,
+  form: FormData,
+): Promise<Response> | Response {
+  if (grantType === "authorization_code") return authorizationCodeGrant(form);
+  if (grantType === "refresh_token") return refreshTokenGrant(form);
+
+  return oauthError("unsupported_grant_type", "Unknown grant_type");
+}
+
 export const handler = define.handlers({
   async POST(ctx) {
-    if (!(await consumeAttempt("token", clientAddress(ctx.req, ctx.info)))) {
-      return oauthError("temporarily_unavailable", "Too many requests", 429);
-    }
-
     const form = await ctx.req.formData();
     const grantType = form.get("grant_type")?.toString();
     const clientId = form.get("client_id")?.toString() ?? "";
+
+    const verdict = await consumeAttempt("token", {
+      address: clientAddress(ctx.req, ctx.info),
+      subject: clientId,
+    });
+    if (!verdict.allowed) {
+      return oauthError(
+        "temporarily_unavailable",
+        "Too many requests",
+        429,
+        retryAfterHeader(verdict),
+      );
+    }
 
     if (!(await resolveClient(clientId))) {
       return oauthError("invalid_client", "Unknown client_id");
     }
 
-    if (grantType === "authorization_code") {
-      return await authorizationCodeGrant(form);
-    }
-    if (grantType === "refresh_token") {
-      return await refreshTokenGrant(form);
-    }
-    return oauthError("unsupported_grant_type", "Unknown grant_type");
+    const response = await grant(grantType, form);
+    if (response.ok) await refundAttempt(verdict);
+
+    return response;
   },
 });
