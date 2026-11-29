@@ -11,6 +11,7 @@
 //! and the index in question loads by scanning, as it did before the snapshot existed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const zigstore = @import("zigstore");
 const Directory = @import("directory.zig").Directory;
@@ -310,11 +311,30 @@ fn write_file(directory: *Directory, file: std.Io.File, identity: *const Written
         // the next section's locked write from waiting on the disk.
         try writer.flush();
         try file.sync(io);
+        drop_page_cache(file);
     }
     assert(written == header.section_count);
     assert(written <= section_order.len);
     try writer.flush();
     try file.sync(io);
+    drop_page_cache(file);
+}
+
+/// Tells the kernel that the file's cached pages will not be read again. The snapshot is read
+/// once a boot and written front to back, 1.17 GB on production, where the pod's page cache is
+/// about 520 MiB (2026-11-29): left alone, its pages stay cached at the cost of store pages
+/// that every request reads. Only clean pages are dropped, so writers call this after a sync.
+/// The advice is an optimisation: a refusal is logged and the snapshot stands as written.
+fn drop_page_cache(file: std.Io.File) void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    assert(file.handle >= 0);
+    const whole_file: i64 = 0;
+    const result = linux.fadvise(file.handle, 0, whole_file, linux.POSIX_FADV.DONTNEED);
+    const errno = linux.errno(result);
+    if (errno != .SUCCESS) {
+        log.warn("derived snapshot stays in the page cache: fadvise answered {t}", .{errno});
+    }
 }
 
 fn write_section(directory: *Directory, writer: *std.Io.Writer, section: Section) !void {
@@ -371,6 +391,7 @@ pub fn restore(directory: *Directory) Restored {
             .{err},
         );
     };
+    drop_page_cache(file);
     assert(restored.count() <= section_order.len);
     // A section restores only after the header matched this store, so the file on disk is a
     // snapshot at the superblock's sequence holding at least these sections.
@@ -595,6 +616,57 @@ test "section writer and reader agree on bytes and crc, and a flipped byte is ca
     _ = try damaged.take_u32();
     try damaged.take(&text);
     try testing.expect(crc != damaged.crc.final());
+}
+
+fn resident_pages(file: std.Io.File, bytes: usize) !usize {
+    const page_bytes = std.heap.pageSize();
+    assert(bytes > 0);
+    assert(bytes % page_bytes == 0);
+    const mapped = try std.posix.mmap(
+        null,
+        bytes,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    );
+    defer std.posix.munmap(mapped);
+
+    var residency: [64]u8 = undefined;
+    const pages = @divExact(bytes, page_bytes);
+    assert(pages <= residency.len);
+    try std.posix.mincore(mapped.ptr, bytes, &residency);
+    var resident: usize = 0;
+    for (residency[0..pages]) |page| resident += page & 1;
+    return resident;
+}
+
+// Goal: after the advice none of a synced file's pages are left in the page cache, and the
+// file still reads back whole. Method: write sixteen pages, sync, count the resident pages
+// through mincore, advise, count again. A file system that keeps no page cache for the file
+// leaves nothing to measure, so the test is skipped there.
+test "drop_page_cache leaves no page of a synced file in the page cache" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const file = try temporary_directory.dir.createFile(testing.io, "pages", .{ .read = true });
+    defer file.close(testing.io);
+
+    const bytes = 16 * std.heap.pageSize();
+    const content = try testing.allocator.alloc(u8, bytes);
+    defer testing.allocator.free(content);
+
+    @memset(content, 0x5a);
+    try file.writePositionalAll(testing.io, content, 0);
+    try file.sync(testing.io);
+    if ((try resident_pages(file, bytes)) == 0) return error.SkipZigTest;
+
+    drop_page_cache(file);
+    try testing.expectEqual(@as(usize, 0), try resident_pages(file, bytes));
+
+    @memset(content, 0);
+    try testing.expectEqual(bytes, try file.readPositionalAll(testing.io, content, 0));
+    try testing.expect(std.mem.allEqual(u8, content, 0x5a));
 }
 
 // Goal: only a header from this binary, this store format and this checkpoint is accepted.
