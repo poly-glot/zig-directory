@@ -48,7 +48,7 @@ function Spelling({ notice }: { notice: SpellingNotice }) {
       Showing results for <strong>{LIST.format(notice.corrected)}</strong>, not
       {" "}
       {LIST.format(notice.typed)}.{" "}
-      <a class="under" href={notice.literalHref}>
+      <a class="under" href={notice.literalHref} rel="nofollow">
         Search for what you typed instead
       </a>
       .
@@ -64,12 +64,13 @@ function Targets({ chips, plainHref }: { chips: Chip[]; plainHref: string }) {
           key={chip.href}
           class={styles.chip}
           href={chip.href}
+          rel="nofollow"
           aria-label={`Remove ${chip.label}`}
         >
           {chip.label} <span aria-hidden="true">×</span>
         </a>
       ))}
-      <a class={`under ${styles.plain}`} href={plainHref}>
+      <a class={`under ${styles.plain}`} href={plainHref} rel="nofollow">
         Search the words instead
       </a>
     </div>
@@ -87,7 +88,12 @@ function Suggested({ suggestions }: { suggestions: Suggestion[] }) {
         >
           <span class="micro">{suggestion.heading}</span>
           {suggestion.chips.map((chip) => (
-            <a key={chip.href} class={styles.chip} href={chip.href}>
+            <a
+              key={chip.href}
+              class={styles.chip}
+              href={chip.href}
+              rel="nofollow"
+            >
               {chip.label}
             </a>
           ))}
@@ -108,7 +114,7 @@ function NoMatch({ relaxations }: { relaxations: Relaxation[] }) {
               {relaxations.map((r) => (
                 <li key={r.href}>
                   Without “{r.label}”:{" "}
-                  <a href={r.href}>
+                  <a href={r.href} rel="nofollow">
                     {r.links.toLocaleString("en-US")}{" "}
                     {r.links === 1 ? "link" : "links"}
                   </a>
@@ -155,7 +161,7 @@ export default function FilteredResults(
         {nextHref
           ? (
             <div class="mt-32">
-              <a class="btn" href={nextHref}>Next page</a>
+              <a class="btn" href={nextHref} rel="nofollow">Next page</a>
             </div>
           )
           : null}

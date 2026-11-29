@@ -1,4 +1,5 @@
 import {
+  BACKEND_BUSY_STATUS,
   type Category,
   DmozError,
   isTooBroad,
@@ -14,6 +15,7 @@ const HTTP_STATUS_BY_DMOZ_STATUS: Record<number, number> = {
   [Status.NotFound]: 404,
   [Status.CategoryNotFound]: 404,
   [Status.Invalid]: 400,
+  [BACKEND_BUSY_STATUS]: 503,
 };
 
 function boundedInteger(
