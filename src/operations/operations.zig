@@ -56,6 +56,7 @@ pub const search_links_ranked = search.search_links_ranked;
 pub const search_links_hybrid = search.search_links_hybrid;
 pub const search_categories_hybrid = search.search_categories_hybrid;
 pub const HybridLinks = search.HybridLinks;
+pub const CategoryRoots = search.CategoryRoots;
 pub const RowSite = search.RowSite;
 pub const QueryTokens = search.QueryTokens;
 pub const query_tokens_max = search.query_tokens_max;

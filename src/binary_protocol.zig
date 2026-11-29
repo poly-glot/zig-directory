@@ -1229,8 +1229,10 @@ fn search_categories_in_mode(
     request: *const SearchRequest,
     limit: u32,
     buffer: []schema.Category,
+    category_roots: *operations.CategoryRoots,
 ) ![]schema.Category {
     assert(limit <= buffer.len);
+    assert(!category_roots.scanned);
     const found = switch (request.mode) {
         .all_terms => try operations.search_categories(db, request.query, limit, buffer),
         .ranked => try operations.search_categories_ranked(db, request.query, limit, buffer),
@@ -1246,6 +1248,7 @@ fn search_categories_in_mode(
                 &embedding,
                 limit,
                 buffer,
+                category_roots,
             );
         },
     };
@@ -1259,6 +1262,7 @@ fn search_links_in_mode(
     limit: u32,
     buffer: []schema.Link,
     site_rows: ?[]operations.RowSite,
+    category_roots: *const operations.CategoryRoots,
 ) !operations.HybridLinks {
     assert(limit <= buffer.len);
     const found: operations.HybridLinks = switch (request.mode) {
@@ -1289,6 +1293,7 @@ fn search_links_in_mode(
                 limit,
                 buffer,
                 site_rows,
+                category_roots,
             );
         },
     };
@@ -1344,11 +1349,20 @@ fn handle_search(db: *Directory, response: []u8, op_byte: u8, payload: []const u
     const limit = @min(request.limit, search_results_max);
     assert(limit <= search_results_max);
 
+    // Both legs of one hybrid search rank the category vectors by the same query, so the
+    // category leg hands the head of its ranking to the link leg (`CategoryRoots`).
+    var category_roots: operations.CategoryRoots = .{};
     var categories_buffer: [search_results_max]schema.Category = undefined;
     const categories = if (request.scope == .links_only)
         categories_buffer[0..0]
     else
-        search_categories_in_mode(db, &request, limit, &categories_buffer) catch |err| {
+        search_categories_in_mode(
+            db,
+            &request,
+            limit,
+            &categories_buffer,
+            &category_roots,
+        ) catch |err| {
             log.warn("search: category search failed: {}", .{err});
             return write_mapped_error(response, op_byte, err);
         };
@@ -1362,7 +1376,14 @@ fn handle_search(db: *Directory, response: []u8, op_byte: u8, payload: []const u
     const found = if (request.scope == .categories_only)
         none
     else
-        search_links_in_mode(db, &request, limit, &links_buffer, site_rows) catch |err| {
+        search_links_in_mode(
+            db,
+            &request,
+            limit,
+            &links_buffer,
+            site_rows,
+            &category_roots,
+        ) catch |err| {
             log.warn("search: link search failed: {}", .{err});
             return write_mapped_error(response, op_byte, err);
         };

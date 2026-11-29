@@ -30,6 +30,38 @@ const category_nearest: usize = 50;
 
 const ScoredId = ranking.ScoredId;
 
+comptime {
+    assert(category_candidates <= category_nearest);
+}
+
+/// The categories nearest a query's vector, best first: the roots of the subtree leg. A search
+/// for categories and links scores every category vector for its category leg, and the link
+/// leg's roots are the head of that same ranking (`ScoredId.ranks_before` is a total order, so
+/// the best three of the best fifty are the best three), so the category leg hands them on
+/// instead of the link leg scoring 632k vectors a second time.
+pub const CategoryRoots = struct {
+    ids: [category_candidates]u64 = undefined,
+    len: u32 = 0,
+    /// False until a scan has filled `ids`; a category leg that fell back to keywords leaves
+    /// it false and the link leg scans for itself.
+    scanned: bool = false,
+
+    fn from_nearest(nearest: []const ScoredId) CategoryRoots {
+        var roots: CategoryRoots = .{ .scanned = true };
+        roots.len = @intCast(@min(nearest.len, category_candidates));
+        for (nearest[0..roots.len], roots.ids[0..roots.len]) |hit, *id| id.* = hit.id;
+        assert(roots.len <= category_candidates);
+        assert(roots.len <= nearest.len);
+        return roots;
+    }
+
+    fn slice(self: *const CategoryRoots) []const u64 {
+        assert(self.scanned);
+        assert(self.len <= category_candidates);
+        return self.ids[0..self.len];
+    }
+};
+
 pub fn search_categories(
     db: *Directory,
     query: []const u8,
@@ -526,6 +558,7 @@ pub fn search_links_hybrid(
     limit: u32,
     buffer: []schema.Link,
     site_rows: ?[]RowSite,
+    category_roots: ?*const CategoryRoots,
 ) !HybridLinks {
     const keyword_clock = db.time_stage(.search_keyword);
     const keyword = try ranked_ids(
@@ -565,7 +598,13 @@ pub fn search_links_hybrid(
 
     const subtree_clock = db.time_stage(.search_subtree);
     var subtree_buffer: [hybrid_candidates]ScoredId = undefined;
-    const subtree = try subtree_candidates(db, &unit, &query_quantized, &subtree_buffer);
+    const subtree = try subtree_candidates(
+        db,
+        &unit,
+        &query_quantized,
+        category_roots,
+        &subtree_buffer,
+    );
     assert(subtree.len <= hybrid_candidates);
     subtree_clock.stop();
 
@@ -604,22 +643,27 @@ fn subtree_candidates(
     db: *Directory,
     unit: *const vector_model.Float,
     query: *const vector_index.Quantized,
+    category_roots: ?*const CategoryRoots,
     out: []ScoredId,
 ) ![]ScoredId {
     if (!db.category_vector_index.ready.load(.acquire)) return out[0..0];
     if (!db.facts.ready.load(.acquire)) return out[0..0];
 
-    var roots_buffer: [category_candidates]ScoredId = undefined;
-    const roots = db.category_vector_index.nearest(db.io, query, &roots_buffer);
-    assert(roots.len <= category_candidates);
-    var root_ids: [category_candidates]u64 = undefined;
-    for (roots, root_ids[0..roots.len]) |root, *id| id.* = root.id;
+    var scanned_here: CategoryRoots = .{};
+    const roots = blk: {
+        if (category_roots) |known| {
+            if (known.scanned) break :blk known;
+        }
+        scanned_here = nearest_category_roots(db, query);
+        break :blk &scanned_here;
+    };
+    assert(roots.scanned);
 
     const ids = try db.facts.subtree_link_ids(
         db.io,
         db.allocator,
         db.scratch(),
-        root_ids[0..roots.len],
+        roots.slice(),
     );
     defer db.scratch().free(ids);
 
@@ -629,6 +673,16 @@ fn subtree_candidates(
     return scored;
 }
 
+fn nearest_category_roots(db: *Directory, query: *const vector_index.Quantized) CategoryRoots {
+    assert(query.scale > 0);
+    var nearest_buffer: [category_candidates]ScoredId = undefined;
+    const nearest = db.category_vector_index.nearest(db.io, query, &nearest_buffer);
+    assert(nearest.len <= category_candidates);
+    return CategoryRoots.from_nearest(nearest);
+}
+
+/// `category_roots`, when given, receives the head of the vector ranking for the link leg of
+/// the same search; it is left unscanned when this leg answers from keywords alone.
 pub fn search_categories_hybrid(
     db: *Directory,
     query: []const u8,
@@ -636,6 +690,7 @@ pub fn search_categories_hybrid(
     query_embedding: *const vector_index.Embedding,
     limit: u32,
     buffer: []schema.Category,
+    category_roots: ?*CategoryRoots,
 ) ![]schema.Category {
     const ranked = try ranked_ids(
         db.scratch(),
@@ -666,6 +721,7 @@ pub fn search_categories_hybrid(
     var nearest_buffer: [category_nearest]ScoredId = undefined;
     const nearest = db.category_vector_index.nearest(db.io, &query_quantized, &nearest_buffer);
     assert(nearest.len <= category_nearest);
+    if (category_roots) |roots| roots.* = CategoryRoots.from_nearest(nearest);
 
     const ranked_top = ranked[0..@min(ranked.len, category_nearest)];
     const fused = try ranking.reciprocal_rank_fusion(db.scratch(), &.{ ranked_top, nearest });
@@ -1570,4 +1626,167 @@ test "ranked search scores a word and its plural as one term, so either spelling
     const news = try search_links_ranked(db, "news", 8, &buffer, null);
     try std.testing.expectEqual(@as(usize, 0), news.len);
     _ = other;
+}
+
+const roots_fixture_categories: usize = 6;
+const roots_fixture_model: u64 = 0xB6E5;
+
+fn roots_fixture_embedding(weights: [3]f32) vector_index.Embedding {
+    var embedding: vector_index.Embedding = @splat(0);
+    for (weights, embedding[1..4]) |weight, *component| component.* = weight;
+    assert(embedding[0] == 0);
+    return embedding;
+}
+
+// Six categories under Top with two links each. Category vectors tie (the first two), nearly
+// tie and differ; every link's own vector points away from the queries' axes, so a link ranks
+// only through its text or through the subtree of a category root.
+fn roots_fixture(db: *Directory, category_ids: *[roots_fixture_categories]u64) !void {
+    const top = try category.create_category(
+        db,
+        0,
+        .{ .name = "Top", .slug = "top", .description = "" },
+    );
+    const names = [roots_fixture_categories][]const u8{ "aa", "bb", "cc", "dd", "ee", "ff" };
+    const category_weights = [roots_fixture_categories][3]f32{
+        .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 0.9, 0.1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 0.5, 0.5, 0 },
+    };
+    var category_writes: [roots_fixture_categories]vector_ops.CategoryVectorWrite = undefined;
+    var link_writes: [roots_fixture_categories * 2]vector_ops.VectorWrite = undefined;
+    var url_buffer: [32]u8 = undefined;
+    for (names, 0..) |name, index| {
+        const id = try category.create_category(
+            db,
+            top,
+            .{ .name = name, .slug = name, .description = "" },
+        );
+        category_ids[index] = id;
+        category_writes[index] = .{
+            .category_id = id,
+            .embedding = roots_fixture_embedding(category_weights[index]),
+        };
+        for (0..2) |nth| {
+            const url = try std.fmt.bufPrint(&url_buffer, "https://{s}{d}.example", .{ name, nth });
+            const title = if (nth == 0) "Harbour pilots" else "Lighthouse keepers";
+            const link_id = try link_operations.create_link(
+                db,
+                id,
+                .{ .url = url, .title = title, .description = "" },
+            );
+            const link = (try link_operations.get_link(db, link_id)).?;
+            var embedding: vector_index.Embedding = @splat(0);
+            embedding[8 + index * 2 + nth] = 1;
+            link_writes[index * 2 + nth] = .{
+                .link_id = link_id,
+                .text_fingerprint = schema.link_text_fingerprint(&link),
+                .embedding = embedding,
+            };
+        }
+    }
+    var link_results: [roots_fixture_categories * 2]vector_ops.VectorWriteResult = undefined;
+    try vector_ops.put_link_vectors(db, roots_fixture_model, &link_writes, &link_results);
+    var category_results: [roots_fixture_categories]vector_ops.VectorWriteResult = undefined;
+    try vector_ops.put_category_vectors(
+        db,
+        roots_fixture_model,
+        &category_writes,
+        &category_results,
+    );
+    for (link_results) |result| assert(result == .ok);
+    for (category_results) |result| assert(result == .ok);
+}
+
+// Goal: a link leg handed the category leg's roots returns byte for byte what it returns when
+// it scans the category vectors itself, as it did before the roots were shared. Method: the
+// fixture above, five queries (tied roots, a lone root, a blend, no category near, and one
+// with keyword hits); for each, the link leg alone, then the category leg followed by the link
+// leg with its roots, and the two link lists compared as bytes. Roots that name the wrong
+// categories must change the answer, which shows the handed roots are what the leg uses.
+test "hybrid search: roots handed over by the category leg give the same links as a scan" {
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const db = try Directory.open_test_instance(std.testing.allocator, &temporary_directory);
+    defer db.deinit_test_instance();
+
+    var category_ids: [roots_fixture_categories]u64 = undefined;
+    try roots_fixture(db, &category_ids);
+    try vector_ops.load_vector_index(db);
+    try vector_ops.load_category_vector_index(db);
+    try @import("operations_facts.zig").load_facts_index(db);
+
+    const queries = [_]struct { text: []const u8, weights: [3]f32 }{
+        .{ .text = "zzzz", .weights = .{ 1, 0, 0 } },
+        .{ .text = "zzzz", .weights = .{ 0, 0, 1 } },
+        .{ .text = "zzzz", .weights = .{ 0.6, 0.8, 0 } },
+        .{ .text = "zzzz", .weights = .{ 0, 0, 0 } },
+        .{ .text = "harbour pilots", .weights = .{ 0, 1, 0 } },
+    };
+    for (queries) |query| {
+        var embedding = roots_fixture_embedding(query.weights);
+        embedding[7] = 0.25;
+        var scanned_buffer: [16]schema.Link = undefined;
+        const scanned = try search_links_hybrid(
+            db,
+            query.text,
+            roots_fixture_model,
+            &embedding,
+            16,
+            &scanned_buffer,
+            null,
+            null,
+        );
+        try std.testing.expect(scanned.vector_used);
+
+        var roots: CategoryRoots = .{};
+        var categories_buffer: [16]schema.Category = undefined;
+        _ = try search_categories_hybrid(
+            db,
+            query.text,
+            roots_fixture_model,
+            &embedding,
+            16,
+            &categories_buffer,
+            &roots,
+        );
+        try std.testing.expect(roots.scanned);
+        try std.testing.expectEqual(@as(u32, category_candidates), roots.len);
+
+        var handed_buffer: [16]schema.Link = undefined;
+        const handed = try search_links_hybrid(
+            db,
+            query.text,
+            roots_fixture_model,
+            &embedding,
+            16,
+            &handed_buffer,
+            null,
+            &roots,
+        );
+        try std.testing.expect(handed.links.len > 0);
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(scanned.links),
+            std.mem.sliceAsBytes(handed.links),
+        );
+
+        var wrong: CategoryRoots = .{ .scanned = true, .len = 1 };
+        wrong.ids[0] = category_ids[4];
+        if (std.mem.indexOfScalar(u64, roots.slice(), category_ids[4]) != null) continue;
+        var wrong_buffer: [16]schema.Link = undefined;
+        const misled = try search_links_hybrid(
+            db,
+            query.text,
+            roots_fixture_model,
+            &embedding,
+            16,
+            &wrong_buffer,
+            null,
+            &wrong,
+        );
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(scanned.links),
+            std.mem.sliceAsBytes(misled.links),
+        ));
+    }
 }
