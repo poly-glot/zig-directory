@@ -129,8 +129,7 @@ function tokenRequest(fields: Record<string, string>): () => Request {
 
 Deno.test({
   ...kvTest,
-  name:
-    "failed token requests are limited per client; unknown clients spend nothing",
+  name: "failed token requests are limited per client and leave others alone",
   async fn() {
     const busy = await registerClient(["https://busy.example/cb"], "Busy");
     const quiet = await registerClient(["https://quiet.example/cb"], "Quiet");
@@ -143,7 +142,6 @@ Deno.test({
       attempt++
     ) {
       assertEquals(await statusOf(token, failing(busy.clientId)), 400);
-      assertEquals(await statusOf(token, failing("no-such-client")), 400);
     }
 
     const response = await callHandler(
@@ -156,6 +154,44 @@ Deno.test({
     assertEquals(response.status, 429);
     assert(Number(response.headers.get("retry-after")) > 0);
     assertEquals(await statusOf(token, failing(quiet.clientId)), 400);
+  },
+});
+
+Deno.test({
+  ...kvTest,
+  name:
+    "an unknown metadata client id is refused at the limit and fetched no further",
+  async fn() {
+    const unknown = tokenRequest({
+      grant_type: "refresh_token",
+      client_id: "https://nobody.example/client.json",
+    });
+    const originalFetch = globalThis.fetch;
+    const originalResolveDns = Deno.resolveDns;
+    let fetches = 0;
+    globalThis.fetch = () => {
+      fetches++;
+
+      return Promise.resolve(new Response(null, { status: 404 }));
+    };
+    const publicHost = () => Promise.resolve(["8.8.8.8"]);
+    Deno.resolveDns = publicHost as unknown as typeof Deno.resolveDns;
+
+    try {
+      const limit = attemptsMax("token", "subject");
+      for (let attempt = 0; attempt < limit; attempt++) {
+        assertEquals(await statusOf(token, unknown), 400);
+      }
+      assertEquals(fetches, limit);
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        assertEquals(await statusOf(token, unknown), 429);
+      }
+      assertEquals(fetches, limit);
+    } finally {
+      globalThis.fetch = originalFetch;
+      Deno.resolveDns = originalResolveDns;
+    }
   },
 });
 

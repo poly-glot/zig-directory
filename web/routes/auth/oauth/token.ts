@@ -108,10 +108,6 @@ export const handler = define.handlers({
     const grantType = form.get("grant_type")?.toString();
     const clientId = form.get("client_id")?.toString() ?? "";
 
-    if (!(await resolveClient(clientId))) {
-      return oauthError("invalid_client", "Unknown client_id");
-    }
-
     const verdict = await consumeAttempt("token", {
       address: clientAddress(ctx.req, ctx.info),
       subject: clientId,
@@ -123,6 +119,10 @@ export const handler = define.handlers({
         429,
         retryAfterHeader(verdict),
       );
+    }
+
+    if (!(await resolveClient(clientId))) {
+      return oauthError("invalid_client", "Unknown client_id");
     }
 
     const response = await grant(grantType, form);
