@@ -1,10 +1,17 @@
 import { DmozClient } from "./dmoz-client.ts";
+import { getKv } from "./kv-users.ts";
 
 export const MAINTENANCE_TIMEOUT_MS = 30 * 60_000;
 export const CONFIRM_FIELD = "confirm";
 export const RUN_VERIFIER_PHRASE = "run verifier";
 
 const MAINTENANCE_POOL_SIZE = 1;
+const RUN_LOCK: Deno.KvKey = ["integrity_run"];
+
+interface RunLock {
+  startedAt: number;
+  expiresAt: number;
+}
 
 export const MAINTENANCE_COST =
   "This runs on one of the database's request threads and holds it until " +
@@ -59,6 +66,40 @@ function unconfirmed(phrase: string): ActionOutcome {
   return { error: `Type "${phrase}" to confirm. Nothing was run.` };
 }
 
+function alreadyRunning(lock: RunLock): ActionOutcome {
+  const startedAt = new Date(lock.startedAt).toISOString();
+
+  return {
+    error: `An integrity action started at ${startedAt} is still running. ` +
+      "Nothing was started; reload this page later to see its result.",
+  };
+}
+
+async function withRunLock(
+  run: () => Promise<ActionOutcome>,
+  now: number = Date.now(),
+): Promise<ActionOutcome> {
+  const kv = await getKv();
+  const held = await kv.get<RunLock>(RUN_LOCK);
+  if (held.value && held.value.expiresAt > now) {
+    return alreadyRunning(held.value);
+  }
+
+  const lock: RunLock = {
+    startedAt: now,
+    expiresAt: now + MAINTENANCE_TIMEOUT_MS,
+  };
+  const taken = await kv.atomic().check(held)
+    .set(RUN_LOCK, lock, { expireIn: MAINTENANCE_TIMEOUT_MS }).commit();
+  if (!taken.ok) return alreadyRunning(lock);
+
+  try {
+    return await run();
+  } finally {
+    await kv.delete(RUN_LOCK);
+  }
+}
+
 export async function applyIntegrityAction(
   form: FormData,
 ): Promise<ActionOutcome> {
@@ -72,7 +113,7 @@ export async function applyIntegrityAction(
         return unconfirmed(RUN_VERIFIER_PHRASE);
       }
 
-      return await runVerifier();
+      return await withRunLock(runVerifier);
     }
 
     if (action === "rebuild_index") {
@@ -80,7 +121,7 @@ export async function applyIntegrityAction(
         return unconfirmed(rebuildPhrase(name));
       }
 
-      return await rebuildIndex(name);
+      return await withRunLock(() => rebuildIndex(name));
     }
 
     return { error: "Unknown action." };

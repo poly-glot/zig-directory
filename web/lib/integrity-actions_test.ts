@@ -33,72 +33,117 @@ function formWith(fields: Record<string, string>): FormData {
   return form;
 }
 
-Deno.test("integrity actions need their typed phrase and run on a client of their own", async (t) => {
-  const backend = startFakeBackend((frame) =>
-    responseFrame(
-      frame.op,
-      frame.op === Op.RunVerifier ? snapshotPayload() : rebuiltPayload(),
-    )
-  );
-  Deno.env.set("DMOZDB_HOST", "127.0.0.1");
-  Deno.env.set("DMOZDB_PORT", String(backend.port));
+Deno.env.set("KV_PATH", ":memory:");
 
-  try {
-    await t.step("without the phrase nothing reaches the backend", async () => {
-      const refusals = [
-        await applyIntegrityAction(formWith({ action: "run_verifier" })),
-        await applyIntegrityAction(
-          formWith({ action: "run_verifier", [CONFIRM_FIELD]: "yes" }),
-        ),
-        await applyIntegrityAction(formWith({
+Deno.test({
+  sanitizeResources: false,
+  name:
+    "integrity actions need their typed phrase and run on a client of their own",
+  async fn(t) {
+    let release = () => {};
+    let held: Promise<void> | null = null;
+    const backend = startFakeBackend(async (frame) => {
+      await held;
+
+      return responseFrame(
+        frame.op,
+        frame.op === Op.RunVerifier ? snapshotPayload() : rebuiltPayload(),
+      );
+    });
+    Deno.env.set("DMOZDB_HOST", "127.0.0.1");
+    Deno.env.set("DMOZDB_PORT", String(backend.port));
+
+    try {
+      await t.step(
+        "without the phrase nothing reaches the backend",
+        async () => {
+          const refusals = [
+            await applyIntegrityAction(formWith({ action: "run_verifier" })),
+            await applyIntegrityAction(
+              formWith({ action: "run_verifier", [CONFIRM_FIELD]: "yes" }),
+            ),
+            await applyIntegrityAction(formWith({
+              action: "rebuild_index",
+              name: "link_by_category",
+              [CONFIRM_FIELD]: rebuildPhrase("another_index"),
+            })),
+          ];
+
+          for (const refusal of refusals) {
+            assertStringIncludes(refusal.error ?? "", "Nothing was run");
+          }
+          assertEquals(backend.frames.length, 0);
+          assertEquals(backend.connectionCount(), 0);
+        },
+      );
+
+      await t.step(
+        "the verifier runs on one new connection",
+        async () => {
+          const outcome = await applyIntegrityAction(formWith({
+            action: "run_verifier",
+            [CONFIRM_FIELD]: RUN_VERIFIER_PHRASE,
+          }));
+
+          assertEquals(outcome, {
+            message: "Verifier completed at 2027-01-15T08:00:00.000Z.",
+          });
+          assertEquals(backend.frames.map((frame) => frame.op), [
+            Op.RunVerifier,
+          ]);
+          assertEquals(backend.connectionCount(), 1);
+        },
+      );
+
+      await t.step("a rebuild opens its own connection too", async () => {
+        const outcome = await applyIntegrityAction(formWith({
           action: "rebuild_index",
           name: "link_by_category",
-          [CONFIRM_FIELD]: rebuildPhrase("another_index"),
-        })),
-      ];
-
-      for (const refusal of refusals) {
-        assertStringIncludes(refusal.error ?? "", "Nothing was run");
-      }
-      assertEquals(backend.frames.length, 0);
-      assertEquals(backend.connectionCount(), 0);
-    });
-
-    await t.step(
-      "the verifier runs on one new connection",
-      async () => {
-        const outcome = await applyIntegrityAction(formWith({
-          action: "run_verifier",
-          [CONFIRM_FIELD]: RUN_VERIFIER_PHRASE,
+          [CONFIRM_FIELD]: rebuildPhrase("link_by_category"),
         }));
 
         assertEquals(outcome, {
-          message: "Verifier completed at 2027-01-15T08:00:00.000Z.",
+          message: "Rebuilt link_by_category: 42 entries inserted in 900 ms.",
         });
-        assertEquals(backend.frames.map((frame) => frame.op), [Op.RunVerifier]);
-        assertEquals(backend.connectionCount(), 1);
-      },
-    );
-
-    await t.step("a rebuild opens its own connection too", async () => {
-      const outcome = await applyIntegrityAction(formWith({
-        action: "rebuild_index",
-        name: "link_by_category",
-        [CONFIRM_FIELD]: rebuildPhrase("link_by_category"),
-      }));
-
-      assertEquals(outcome, {
-        message: "Rebuilt link_by_category: 42 entries inserted in 900 ms.",
+        assertEquals(backend.connectionCount(), 2);
       });
-      assertEquals(backend.connectionCount(), 2);
-    });
 
-    await t.step("an unknown action is refused", async () => {
-      assertEquals(await applyIntegrityAction(formWith({ action: "drop" })), {
-        error: "Unknown action.",
+      await t.step(
+        "a second action is refused while one is running",
+        async () => {
+          held = new Promise((resolve) => release = resolve);
+          const verify = formWith({
+            action: "run_verifier",
+            [CONFIRM_FIELD]: RUN_VERIFIER_PHRASE,
+          });
+
+          const first = applyIntegrityAction(verify);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          const second = await applyIntegrityAction(verify);
+
+          assertStringIncludes(second.error ?? "", "is still running");
+          assertEquals(backend.connectionCount(), 3);
+
+          release();
+          held = null;
+          assertStringIncludes(
+            (await first).message ?? "",
+            "Verifier completed",
+          );
+          assertStringIncludes(
+            (await applyIntegrityAction(verify)).message ?? "",
+            "Verifier completed",
+          );
+        },
+      );
+
+      await t.step("an unknown action is refused", async () => {
+        assertEquals(await applyIntegrityAction(formWith({ action: "drop" })), {
+          error: "Unknown action.",
+        });
       });
-    });
-  } finally {
-    await backend.close();
-  }
+    } finally {
+      await backend.close();
+    }
+  },
 });
