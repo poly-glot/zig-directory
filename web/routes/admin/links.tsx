@@ -1,9 +1,11 @@
 import { page } from "fresh";
 import { define } from "../../utils.ts";
 import {
+  DmozError,
   getClient,
   type Link,
   type LinkStatus,
+  type LinkStatusFilter,
 } from "../../lib/dmoz-client.ts";
 import { enrichLink } from "../../lib/link-enrichment.ts";
 import AdminShell from "../../components/admin/AdminShell/AdminShell.tsx";
@@ -79,6 +81,34 @@ function parseStatusFilter(raw: string | null): StatusFilter {
   return "all";
 }
 
+async function searchLinks(
+  client: ReturnType<typeof getClient>,
+  query: string,
+  status: LinkStatusFilter,
+  afterId: number,
+): Promise<{ links: Link[]; nextAfterId: number }> {
+  const found = await client.queryLinks({
+    afterId,
+    allWords: true,
+    limit: PAGE_SIZE,
+    status,
+    words: query,
+  }).catch((e) => {
+    if (e instanceof DmozError) return null;
+    throw e;
+  });
+  if (found?.ready) {
+    return { links: found.links, nextAfterId: found.nextAfterId };
+  }
+
+  const oldest = await client.search(query, {
+    limit: PAGE_SIZE,
+    scope: "links",
+    status,
+  });
+  return { links: oldest.links, nextAfterId: 0 };
+}
+
 async function loadLinks(
   client: ReturnType<typeof getClient>,
   categoryId: number,
@@ -94,20 +124,9 @@ async function loadLinks(
   const status = filter === "all" ? undefined : filter;
   const listStatus = status ?? "any";
 
-  // Search mode: the search op caps at 50 hits and has no cursor, so there is
-  // no pagination here. Status is applied client-side over the hit set.
   if (query.length >= 2) {
-    const res = await client.search(query, {
-      scope: "links",
-      limit: PAGE_SIZE,
-      status: "any",
-    });
-    return {
-      links: res.links.filter((l) => !status || l.status === status),
-      subtreeMode: false,
-      isRoot: false,
-      nextAfterId: 0,
-    };
+    const found = await searchLinks(client, query, listStatus, afterId);
+    return { ...found, subtreeMode: false, isRoot: false };
   }
 
   if (categoryId <= 0) {
