@@ -239,3 +239,51 @@ handful of hand-typed probes.
   running app (set `BASE=http://localhost:8000`; unset, it targets prod at `https://directory.junaid.guru`) and reports
   hit@10, so an offline delta is checked against the real pipeline before
   and after a change.
+
+## Live relevance on the full directory (`live_lookups.py`, 2026-12-12)
+
+The 300 lookups were each written about one link in the 91,995-link store, and
+lookup recall@10 asks whether that one link comes back. On production's
+3,042,241 links most of those descriptions fit many sites: "a humane society
+with animal listings and shelter info" now returns three other humane
+societies, so the strict measure counts a good answer as a miss. This check
+keeps the strict measure and adds one that asks whether the results answer the
+question.
+
+| Measure, top 10 on production | Score |
+| --- | --- |
+| Expected link found (the old recall@10, matched by URL) | 0.713 |
+| Answered: the expected link or any result judged relevant | 0.940 |
+| Relevant results per question | 3.02 |
+
+`lookup_questions.jsonl` holds the 300 questions with the expected link's URL
+and title, since link ids changed when the full dump was imported.
+`relevance_judgements.jsonl` holds a verdict and a short reason for each of the
+2,786 other results.
+
+A result is relevant when a person who typed the query would be satisfied to
+be shown it: the right subject and the right kind of site, with every
+qualifier in the query met (a genre, a period, a place, "official", "oldest",
+"grave details"). Verdicts come from the title, description and category path,
+never from fetching the site.
+
+Claude Haiku 5.5 judged every result. Claude Sonnet 5.5 then re-checked the
+1,126 results Haiku had accepted, and kept 691. A separate Sonnet auditor
+judged a random 150 blind before reading either set: it agreed with Haiku on
+135, with Haiku saying relevant on 14 it rejected, and agreed with the final
+set on 135, with the final set rejecting 14 it accepted. The true answered rate
+therefore sits between the final 0.940 and Haiku's 0.960.
+
+Where the expected link is missed, the usual cause is a broad description with
+many fitting sites. Real misses also remain: a question about a jazz
+musician's site returns fan pages titled "Title of Page", and a qualifier such
+as a species, a period or a denomination is often matched only by topic.
+
+```sh
+python3 live_lookups.py fetch   # top 10 from production into out/live_lookups.jsonl
+python3 live_lookups.py score   # both measures; reports results not yet judged
+```
+
+`BASE=http://localhost:8000` points the fetch at a local app. Results that
+change after a deploy show up as unjudged in the score and need judging before
+the answered figure is comparable.
