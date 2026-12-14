@@ -204,20 +204,9 @@ jobs:
           fi
           echo "superseded=$SUPERSEDED" >> "$GITHUB_OUTPUT"
 
-      - name: Create namespace and image-pull secret
+      - name: Create namespace
         if: steps.order.outputs.superseded != 'true'
-        run: |
-          # Create the namespace and label it so the ClusterSecret operator
-          # keeps the OCIR pull secret (ocirsecret) in sync here.
-          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-          kubectl label namespace "$NAMESPACE" registry=oci --overwrite
-
-          # Copy ocirsecret now so the first image pull does not race the
-          # operator's reconcile loop. ownerReferences are stripped so the
-          # copy is not garbage-collected with a foreign owner.
-          kubectl get secret ocirsecret --namespace=default -o json \
-            | jq 'del(.metadata.namespace,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.annotations,.metadata.ownerReferences)' \
-            | kubectl apply --namespace="$NAMESPACE" -f - || true
+        run: kubectl apply -f deployment/base/namespace.yaml
 
       # The new tags are written to the kustomization in the working tree only.
       # They are committed to main by the last step, after the rollout and the
